@@ -1,13 +1,12 @@
 use super::*;
-use dagaz_protocol::{JobStatus, Quality, Track};
-use dagaz_windows::{
-    UploadDraft,
-    audio::{AudioPlayer, AudioState, AudioStatus},
-};
+use dagaz_protocol::{Playlist, Quality, Track};
+use dagaz_windows::audio::{AudioPlayer, AudioState, AudioStatus};
 use gpui_kit::component::input::{InputEvent, InputState};
 use tokio::sync::watch;
 use uuid::Uuid;
+mod management;
 mod system_media;
+use management::Management;
 use souvlaki::MediaControlEvent;
 use system_media::SystemMedia;
 
@@ -16,6 +15,7 @@ enum Section {
     Tracks,
     Albums,
     Artists,
+    Playlists,
     Album(Uuid),
     Artist(Uuid),
 }
@@ -27,20 +27,25 @@ struct Group {
 enum Rows {
     Tracks(Vec<Track>),
     Groups(Vec<Group>),
+    Playlists(Vec<Playlist>),
 }
 
 pub(super) struct Browser {
     search: Entity<InputState>,
     submitted_query: String,
     section: Section,
+    displayed_section: Section,
+    queue_request: u64,
     tracks: Vec<Track>,
     groups: Vec<Group>,
     cursor: Option<String>,
     loading: bool,
     request: u64,
     message: String,
-    upload: Option<UploadDraft>,
-    uploading: bool,
+    management: Management,
+    playlists: Vec<Playlist>,
+    covers: std::collections::BTreeMap<Uuid, Option<Arc<Image>>>,
+    cover_pending: std::collections::HashSet<Uuid>,
     quality: Quality,
     queue: Vec<Track>,
     order: Vec<usize>,
@@ -73,14 +78,18 @@ impl Browser {
             search,
             submitted_query: String::new(),
             section: Section::Tracks,
+            displayed_section: Section::Tracks,
+            queue_request: 0,
             tracks: vec![],
             groups: vec![],
             cursor: None,
             loading: false,
             request: 0,
             message: String::new(),
-            upload: None,
-            uploading: false,
+            management: Management::new(window, cx),
+            playlists: vec![],
+            covers: Default::default(),
+            cover_pending: Default::default(),
             quality: Quality::Original,
             queue: vec![],
             order: vec![],
@@ -106,8 +115,10 @@ impl Browser {
         self.message.clear();
         self.cursor = None;
         self.loading = false;
-        self.upload = None;
-        self.uploading = false;
+        self.management.reset();
+        self.playlists.clear();
+        self.covers.clear();
+        self.cover_pending.clear();
         self.was_playing = false;
     }
     fn reorder(&mut self) {
@@ -150,14 +161,16 @@ impl Dagaz {
         self.browser.request += 1;
         let request = self.browser.request;
         if !append {
-            self.browser.tracks.clear();
-            self.browser.groups.clear();
             self.browser.cursor = None;
         }
         cx.notify();
         let task = self.runtime.spawn(async move {
             let cursor = cursor.as_deref();
             match section {
+                Section::Playlists => {
+                    let page = connection.playlists(cursor).await?;
+                    Ok((Rows::Playlists(page.items), page.next_cursor))
+                }
                 Section::Albums => {
                     let page = connection.albums(cursor).await?;
                     Ok((
@@ -213,13 +226,29 @@ impl Dagaz {
                 this.browser.loading = false;
                 match result {
                     Ok((rows, cursor)) => {
+                        this.library_reachable(true);
                         this.browser.cursor = cursor;
+                        if !append {
+                            this.browser.tracks.clear();
+                            this.browser.groups.clear();
+                            this.browser.playlists.clear();
+                            this.browser.displayed_section = section;
+                        }
                         match rows {
                             Rows::Tracks(rows) => this.browser.tracks.extend(rows),
                             Rows::Groups(rows) => this.browser.groups.extend(rows),
+                            Rows::Playlists(rows) => this.browser.playlists.extend(rows),
                         }
                     }
-                    Err(error) => this.browser.message = error.to_string(),
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            ClientError::ServerUnavailable | ClientError::PairingRequired
+                        ) {
+                            this.library_reachable(false);
+                        }
+                        this.browser.message = error.to_string();
+                    }
                 }
                 cx.notify();
             });
@@ -228,6 +257,7 @@ impl Dagaz {
     }
 
     fn start_track(&mut self, track: usize, cx: &mut Context<Self>) {
+        self.browser.queue_request += 1;
         self.browser.queue = self.browser.tracks.clone();
         self.browser.order.clear();
         self.browser.reorder();
@@ -265,6 +295,43 @@ impl Dagaz {
             cx.notify();
         }
     }
+    fn play_playlist(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        let device = connection.device_id();
+        self.browser.queue_request += 1;
+        let request = self.browser.queue_request;
+        let task = self
+            .runtime
+            .spawn(async move { connection.playlist_tracks(id).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.unwrap_or(Err(ClientError::ServerUnavailable));
+            let _ = this.update(cx, |this, cx| {
+                if this.browser.queue_request != request
+                    || this
+                        .connection
+                        .as_ref()
+                        .is_none_or(|connection| connection.device_id() != device)
+                {
+                    return;
+                }
+                match result {
+                    Ok((_, tracks)) if !tracks.is_empty() => {
+                        this.browser.queue = tracks;
+                        this.browser.order.clear();
+                        this.browser.reorder();
+                        this.browser.index = 0;
+                        this.play_queue(cx);
+                    }
+                    Ok(_) => this.browser.message = "В плейлисте пока нет треков.".into(),
+                    Err(error) => this.browser.message = error.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn next_track(&mut self, cx: &mut Context<Self>) {
         if self.browser.index + 1 < self.browser.order.len() {
             self.browser.index += 1;
@@ -300,6 +367,7 @@ impl Dagaz {
         }
     }
     pub(super) fn poll_player(&mut self, cx: &mut Context<Self>) {
+        self.poll_upload(cx);
         while let Some(event) = self
             .browser
             .system_media
@@ -349,155 +417,46 @@ impl Dagaz {
         cx.notify();
     }
 
-    fn upload(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        let Some(connection) = self.connection.clone() else {
-            return;
-        };
-        if self.browser.uploading {
-            return;
-        }
-        let previous = self.browser.upload.clone();
-        let device = connection.device_id();
-        self.browser.uploading = true;
-        self.browser.message = "Отправляем файл…".into();
-        cx.notify();
-        let task = self.runtime.spawn(async move {
-            let draft = if let Some(path) = path {
-                UploadDraft::open(path).await
-            } else {
-                previous.ok_or(ClientError::InvalidInput)
-            };
-            match draft {
-                Ok(draft) => {
-                    let result = draft.send(&connection).await;
-                    (Some(draft), result)
-                }
-                Err(error) => (None, Err(error)),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let (draft, result) = task
-                .await
-                .unwrap_or((None, Err(ClientError::ServerUnavailable)));
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .connection
-                    .as_ref()
-                    .is_none_or(|connection| connection.device_id() != device)
-                {
-                    return;
-                }
-                this.browser.uploading = false;
-                this.browser.upload = None;
-                match result {
-                    Ok(job) if matches!(job.status, JobStatus::Succeeded) => {
-                        this.browser.message = "Трек добавлен в библиотеку.".into();
-                        this.load_library(false, cx);
-                    }
-                    Ok(_) => this.browser.message = "Сервер не смог импортировать файл.".into(),
-                    Err(error) => {
-                        this.browser.message = error.to_string();
-                        if matches!(
-                            error,
-                            ClientError::ServerUnavailable | ClientError::RateLimited
-                        ) {
-                            this.browser.upload = draft;
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn choose_file(&mut self, cx: &mut Context<Self>) {
-        let request = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Выбери аудиофайл".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = request.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| this.upload(Some(path), cx));
-            }
-        })
-        .detach();
-    }
-
     pub(super) fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.browser.status.borrow().clone();
-        let mut list = div()
-            .id("catalog-results")
+        let count =
+            self.browser.tracks.len() + self.browser.groups.len() + self.browser.playlists.len();
+        let list = if count == 0 {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(if self.browser.loading {
+                    ""
+                } else {
+                    "Ничего не найдено"
+                })
+                .into_any_element()
+        } else {
+            uniform_list(
+                "catalog-results",
+                count,
+                cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|index| this.catalog_row(index, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
-        for (index, track) in self.browser.tracks.iter().enumerate() {
-            let label = format!(
-                "{}   ·   {}",
-                track.title.as_ref().unwrap_or(&track.filename),
-                track.artist.as_deref().unwrap_or("Неизвестный исполнитель")
-            );
-            list = list.child(
-                div().py_1().child(
-                    Button::new(("track", index))
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.start_track(index, cx))),
-                ),
-            );
-        }
-        for (index, group) in self.browser.groups.iter().enumerate() {
-            let section = if self.browser.section == Section::Albums {
-                Section::Album(group.id)
-            } else {
-                Section::Artist(group.id)
-            };
-            list = list.child(
-                div().py_1().child(
-                    Button::new(("group", index))
-                        .label(group.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.browser.section = section;
-                            this.load_library(false, cx);
-                        })),
-                ),
-            );
-        }
-        if self.browser.cursor.is_some() {
-            list = list.child(
-                Button::new("more")
-                    .label("Ещё")
-                    .disabled(self.browser.loading)
-                    .on_click(cx.listener(|this, _, _, cx| this.load_library(true, cx))),
-            );
-        } else if self.browser.tracks.is_empty()
-            && self.browser.groups.is_empty()
-            && !self.browser.loading
-        {
-            list = list.child(div().text_color(rgb(0x91a0b4)).child("Ничего не найдено"));
-        }
-        let mut actions = div().flex().gap_2().child(
-            Button::new("upload")
-                .label("Загрузить файл")
-                .disabled(self.browser.uploading)
-                .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
-        );
-        if let Some(upload) = &self.browser.upload {
-            actions = actions.child(
-                Button::new("resume-upload")
-                    .label(format!("Продолжить · {}", upload.filename()))
-                    .disabled(self.browser.uploading)
-                    .on_click(cx.listener(|this, _, _, cx| this.upload(None, cx))),
-            );
-        }
+            .into_any_element()
+        };
+        let more = self.browser.cursor.is_some().then(|| {
+            Button::new("more")
+                .label("Ещё")
+                .disabled(self.browser.loading)
+                .on_click(cx.listener(|this, _, _, cx| this.load_library(true, cx)))
+        });
         let mut categories = div().flex().gap_2();
         for (index, (label, section)) in [
             ("Треки", Section::Tracks),
             ("Альбомы", Section::Albums),
             ("Исполнители", Section::Artists),
+            ("Плейлисты", Section::Playlists),
         ]
         .into_iter()
         .enumerate()
@@ -531,6 +490,9 @@ impl Dagaz {
         }
         div()
             .size_full()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.upload_paths(paths.0.to_vec(), cx);
+            }))
             .flex()
             .flex_col()
             .gap_3()
@@ -561,15 +523,128 @@ impl Dagaz {
                     ),
             )
             .child(categories)
-            .child(actions)
+            .child(self.management_actions(cx))
             .child(quality)
             .child(if self.browser.loading {
                 "Загрузка библиотеки…".into()
             } else {
                 self.browser.message.clone()
             })
+            .child(self.management_panel(cx))
             .child(list)
+            .children(more)
             .child(self.transport(&status, cx))
+    }
+
+    fn catalog_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = div()
+            .h(px(38.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .overflow_hidden();
+        if let Some(track) = self.browser.tracks.get(index).cloned() {
+            let label = format!(
+                "{} · {}",
+                track.title.as_ref().unwrap_or(&track.filename),
+                track.artist.as_deref().unwrap_or("Неизвестный исполнитель")
+            );
+            let cover = track.artwork_id.and_then(|id| self.cover(id, cx));
+            return row
+                .child(
+                    div()
+                        .size(px(30.))
+                        .children(cover.map(|image| img(image).size_full().rounded_sm())),
+                )
+                .child(
+                    Button::new(("track", index))
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.start_track(index, cx))),
+                )
+                .child(self.track_actions(&track, cx))
+                .into_any_element();
+        }
+        let offset = index - self.browser.tracks.len();
+        if let Some(group) = self.browser.groups.get(offset) {
+            let section = if self.browser.displayed_section == Section::Albums {
+                Section::Album(group.id)
+            } else {
+                Section::Artist(group.id)
+            };
+            return row
+                .child(
+                    Button::new(("group", index))
+                        .label(group.name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.browser.section = section;
+                            this.load_library(false, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+        if let Some(playlist) = self
+            .browser
+            .playlists
+            .get(offset - self.browser.groups.len())
+        {
+            let id = playlist.id;
+            return row
+                .child(
+                    Button::new(("playlist", index))
+                        .disabled(!self.browser.management.ready())
+                        .label(format!(
+                            "{} · {} треков",
+                            playlist.name, playlist.total_count
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_playlist(Some(id), window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(("play-playlist", index))
+                        .label("Играть")
+                        .on_click(cx.listener(move |this, _, _, cx| this.play_playlist(id, cx))),
+                )
+                .into_any_element();
+        }
+        row.into_any_element()
+    }
+
+    fn cover(&mut self, id: Uuid, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        if let Some(image) = self.browser.covers.get(&id) {
+            return image.clone();
+        }
+        let connection = self.connection.clone()?;
+        if self.browser.cover_pending.len() >= 4 || !self.browser.cover_pending.insert(id) {
+            return None;
+        }
+        let device = connection.device_id();
+        let task = self
+            .runtime
+            .spawn(async move { connection.cover_thumbnail(id).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .connection
+                    .as_ref()
+                    .is_none_or(|connection| connection.device_id() != device)
+                {
+                    return;
+                }
+                this.browser.cover_pending.remove(&id);
+                if this.browser.covers.len() >= 256 {
+                    this.browser.covers.pop_first();
+                }
+                this.browser.covers.insert(
+                    id,
+                    result.map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes))),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+        None
     }
 
     fn transport(&self, status: &AudioStatus, cx: &mut Context<Self>) -> impl IntoElement {

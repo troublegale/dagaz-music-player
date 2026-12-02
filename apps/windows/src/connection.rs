@@ -21,6 +21,8 @@ pub enum ClientError {
     MediaGone,
     QualityFailed,
     RateLimited,
+    Conflict,
+    InvalidArtwork,
 }
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -31,6 +33,8 @@ impl std::fmt::Display for ClientError {
         Self::MediaGone => "Эта версия трека недоступна. Обнови библиотеку.",
         Self::QualityFailed => "Выбранное качество недоступно. Попробуй оригинал.",
         Self::RateLimited => "Сервер просит повторить запрос позже.",
+        Self::Conflict => "Данные изменились на сервере. Обнови их перед сохранением.",
+        Self::InvalidArtwork => "Выбери корректную обложку JPEG или PNG до 10 МиБ.",
         })
     }
 }
@@ -72,6 +76,7 @@ pub(crate) fn check_status(
     Err(match actual.as_u16() {
         401 | 403 => ClientError::PairingRequired,
         404 | 410 | 412 => ClientError::MediaGone,
+        409 => ClientError::Conflict,
         425 => ClientError::Preparing,
         429 => ClientError::RateLimited,
         408 | 500..=599 => ClientError::ServerUnavailable,

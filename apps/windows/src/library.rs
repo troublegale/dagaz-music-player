@@ -3,8 +3,8 @@ use crate::{
     connection::{check_status, response},
 };
 use dagaz_protocol::{
-    Album, Artist, Job, JobStatus, MediaDescriptor, Page, Playlist, Quality, Track, UploadCreate,
-    UploadState, UploadStatus,
+    Album, Artist, Job, MediaDescriptor, Page, Playlist, Quality, Track, UploadCreate, UploadState,
+    UploadStatus,
 };
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -70,6 +70,14 @@ impl UploadDraft {
         &self.create.filename
     }
     pub async fn send(&self, connection: &ServerConnection) -> Result<Job, ClientError> {
+        self.send_with_progress(connection, |_, _| {}).await
+    }
+
+    pub async fn send_with_progress(
+        &self,
+        connection: &ServerConnection,
+        progress: impl Fn(i64, i64),
+    ) -> Result<Job, ClientError> {
         use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let mut file = tokio::fs::File::open(&self.path)
@@ -103,6 +111,7 @@ impl UploadDraft {
             return Err(ClientError::MediaGone);
         }
         let id = upload.id;
+        progress(upload.offset, upload.total_bytes);
         let path = format!("api/v1/uploads/{id}");
         file.seek(std::io::SeekFrom::Start(upload.offset as u64))
             .await
@@ -136,8 +145,9 @@ impl UploadDraft {
             {
                 return Err(ClientError::InvalidResponse);
             }
+            progress(upload.offset, upload.total_bytes);
         }
-        let mut job: Job = response(
+        let job: Job = response(
             connection
                 .request(Method::POST, api(&format!("{path}/complete"))?)?
                 .header(
@@ -150,24 +160,11 @@ impl UploadDraft {
             StatusCode::ACCEPTED,
         )
         .await?;
-        let job_path = format!("api/v1/jobs/{}", job.id);
-        while matches!(job.status, JobStatus::Queued | JobStatus::Running) {
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-            job = response(
-                connection
-                    .request(Method::GET, api(&job_path)?)?
-                    .send()
-                    .await
-                    .map_err(|_| ClientError::ServerUnavailable)?,
-                StatusCode::OK,
-            )
-            .await?;
-        }
-        Ok(job)
+        connection.wait_for_job(job).await
     }
 }
 
-fn upload_key(input: &str) -> String {
+pub(crate) fn upload_key(input: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(input.as_bytes());
     let mut bytes = [0; 16];
@@ -184,7 +181,7 @@ pub(crate) fn quality_name(quality: Quality) -> &'static str {
 }
 
 impl ServerConnection {
-    async fn catalog<T: DeserializeOwned>(
+    pub(crate) async fn catalog<T: DeserializeOwned>(
         &self,
         path: &str,
         filters: &[(&str, &str)],

@@ -48,3 +48,17 @@ Streaming requests aligned blocks of up to 512 KiB. Only the current block, one
 sequential block and the first block of the next track are kept ahead of the
 decoder. Window or application restart does not persist the upload draft,
 playback queue or shuffle seed in W2. W3 covers durable local storage.
+
+## W5 library editing
+
+The Windows client tests cover folder selection with duplicate names, omitted
+and cleared fields, and a lost upload response after the server accepted a
+chunk. The repeat sends the same creation key and starts at the confirmed offset.
+The live RustFS test applies an artwork and clears tags on two tracks while a
+third conflicts. It checks that the stale change leaves the newer tag intact.
+It also verifies rejection of invalid artwork and stale deletions, plus
+playlist create, rename, delete and 105 ordered occurrences across two pages.
+
+Catalog rows are virtualized and cover images load asynchronously. Manual
+keyboard navigation, Explorer drag-and-drop and visual inspection of the
+connected editor remain to be checked on the actual window.

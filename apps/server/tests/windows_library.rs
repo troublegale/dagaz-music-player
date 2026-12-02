@@ -2,8 +2,9 @@
 mod common;
 
 use common::TestServer;
-use dagaz_protocol::{JobStatus, Quality};
-use dagaz_windows::{ServerConnection, UploadDraft};
+use dagaz_protocol::{JobStatus, MetadataPatch, Patch, Quality, TrackRevision};
+use dagaz_windows::{ClientError, ServerConnection, UploadDraft};
+use uuid::Uuid;
 
 #[tokio::test]
 async fn windows_upload_search_and_read_revision() {
@@ -48,5 +49,131 @@ async fn windows_upload_search_and_read_revision() {
         let slice = connection.audio_range(&media, 11, 97).await.unwrap();
         assert_eq!(slice, bytes[11..108]);
     }
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn windows_editor_preserves_partial_conflicts_and_playlist_order() {
+    let server = TestServer::spawn().await;
+    let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+    let connection =
+        ServerConnection::pair(server.url.parse().unwrap(), &code, "Windows editor fixture")
+            .await
+            .unwrap();
+    let first = common::audio::import(&server, "pcm.wav").await;
+    let second = common::audio::import(&server, "tone.flac").await;
+    let third = common::audio::import(&server, "vbr.mp3").await;
+    let revision = |track: &dagaz_protocol::Track| TrackRevision {
+        track_id: track.id,
+        expected_revision: track.revision,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let invalid = dir.path().join("bad.png");
+    std::fs::write(&invalid, b"wrong bytes").unwrap();
+    assert!(matches!(
+        connection.upload_artwork(&invalid).await,
+        Err(ClientError::InvalidArtwork)
+    ));
+    let png = dir.path().join("cover.png");
+    std::fs::write(&png, include_bytes!("../../../fixtures/artwork/cover.png")).unwrap();
+    let artwork = connection.upload_artwork(&png).await.unwrap();
+    assert!(
+        !connection
+            .cover_thumbnail(artwork)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let job = connection
+        .edit_metadata(
+            vec![revision(&first)],
+            MetadataPatch {
+                artist: Patch::Set("Новый исполнитель".into()),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(job.status, JobStatus::Succeeded));
+    let batch = connection
+        .edit_metadata(
+            vec![revision(&first), revision(&second), revision(&third)],
+            MetadataPatch {
+                artist: Patch::Clear,
+                artwork_id: Patch::Set(artwork),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(batch.status, JobStatus::Partial));
+    assert_eq!(batch.errors.len(), 1);
+    assert_eq!(batch.errors[0].code, "revision_conflict");
+    assert_eq!(
+        connection.track(first.id).await.unwrap().artist.as_deref(),
+        Some("Новый исполнитель")
+    );
+    for id in [second.id, third.id] {
+        let current = connection.track(id).await.unwrap();
+        assert_eq!(current.artist, None);
+        assert_eq!(current.artwork_id, Some(artwork));
+    }
+
+    let create = Uuid::new_v4();
+    let playlist = connection
+        .create_playlist("Метро".into(), create)
+        .await
+        .unwrap();
+    let entries = [third.id, first.id, third.id, second.id]
+        .into_iter()
+        .cycle()
+        .take(105)
+        .collect::<Vec<_>>();
+    let saved = connection
+        .replace_playlist(&playlist, entries.clone(), Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(matches!(
+        connection.create_playlist("Метро".into(), create).await,
+        Err(ClientError::Conflict)
+    ));
+    let ordered = connection.playlist_tracks(saved.id).await.unwrap().1;
+    assert_eq!(
+        ordered
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>(),
+        entries
+    );
+    let updated = connection
+        .rename_playlist(&saved, "Утро".into(), Uuid::new_v4())
+        .await
+        .unwrap();
+    assert_eq!(connection.playlist(updated.id).await.unwrap().name, "Утро");
+    assert!(matches!(
+        connection.delete_playlist(&saved, Uuid::new_v4()).await,
+        Err(ClientError::Conflict)
+    ));
+    connection
+        .delete_playlist(&updated, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(connection.playlists(None).await.unwrap().items.is_empty());
+    assert!(connection.track(first.id).await.is_ok());
+    assert!(matches!(
+        connection.delete_track(&first, Uuid::new_v4()).await,
+        Err(ClientError::Conflict)
+    ));
+    let current = connection.track(first.id).await.unwrap();
+    connection
+        .delete_track(&current, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(matches!(
+        connection.track(first.id).await,
+        Err(ClientError::MediaGone)
+    ));
     server.finish().await;
 }
