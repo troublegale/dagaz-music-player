@@ -26,4 +26,25 @@ button after this correction; no new visual snapshot framework was introduced.
 Not yet verified: Windows 10, alternate DPI/text scaling, mutex behavior across
 separate Windows logon sessions, live public HTTPS, power loss during filesystem
 replacement, or the final whole-product acceptance checks. The release binary
-currently provides connection setup, not the planned library/player UI.
+at W1 provided connection setup only.
+
+## W2 catalog and streaming
+
+The Windows client pairs with the real Rust/SQLite/RustFS fixture, uploads WAV,
+MP3 and FLAC, finds the imported tracks through search, and receives the expected
+bytes from each pinned revision. The loopback transport tests additionally cover
+Cyrillic and cursor forwarding, effective quality and HTTP 425, rejection of a
+wrong Content-Range, a seek into a different block, and cancellation during
+an outage. The decoder test starts a 90-second WAV before receiving its entire
+body and seeks in all three formats.
+
+The opt-in test with a Windows audio endpoint verifies user pause through a
+simulated outage and seek, separately requested bytes for the next track, and
+play/stop on the native output. A process smoke test with its own profile
+created and closed the GPUI window. Manual system media key and connected-window
+interaction coverage remains for the release checks.
+
+Streaming requests aligned blocks of up to 512 KiB. Only the current block, one
+sequential block and the first block of the next track are kept ahead of the
+decoder. Window or application restart does not persist the upload draft,
+playback queue or shuffle seed in W2. W3 covers durable local storage.

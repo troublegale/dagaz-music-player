@@ -17,12 +17,21 @@ pub enum ClientError {
     Storage,
     AlreadyRunning,
     UnsupportedPlatform,
+    Preparing,
+    MediaGone,
+    QualityFailed,
+    RateLimited,
 }
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
         Self::InvalidAddress=>"Укажи адрес HTTPS без логина, пути и параметров. HTTP доступен только на этом компьютере.",
-        Self::InvalidInput=>"Проверь одноразовый код и имя устройства.",Self::PairingRequired=>"Нужна новая привязка. Проверь код или получи новый на сервере.",Self::ServerUnavailable=>"Сервер недоступен. Проверь адрес и подключение к сети.",Self::InvalidResponse=>"Сервер вернул неожиданный ответ.",Self::Storage=>"Не удалось прочитать или сохранить подключение.",Self::AlreadyRunning=>"Dagaz уже запущен для этого профиля.",Self::UnsupportedPlatform=>"Защищённое хранилище этого клиента требует Windows.",})
+        Self::InvalidInput=>"Проверь введённые данные.",Self::PairingRequired=>"Нужна новая привязка. Проверь код или получи новый на сервере.",Self::ServerUnavailable=>"Сервер недоступен. Проверь адрес и подключение к сети.",Self::InvalidResponse=>"Сервер вернул неожиданный ответ.",Self::Storage=>"Не удалось прочитать или сохранить файл.",Self::AlreadyRunning=>"Dagaz уже запущен для этого профиля.",Self::UnsupportedPlatform=>"Защищённое хранилище этого клиента требует Windows.",
+        Self::Preparing => "Сервер готовит выбранное качество…",
+        Self::MediaGone => "Эта версия трека недоступна. Обнови библиотеку.",
+        Self::QualityFailed => "Выбранное качество недоступно. Попробуй оригинал.",
+        Self::RateLimited => "Сервер просит повторить запрос позже.",
+        })
     }
 }
 impl std::error::Error for ClientError {}
@@ -53,26 +62,34 @@ fn client() -> Result<reqwest::Client, ClientError> {
         .build()
         .map_err(|_| ClientError::ServerUnavailable)
 }
-async fn response<T: serde::de::DeserializeOwned>(
+pub(crate) fn check_status(
+    actual: reqwest::StatusCode,
+    expected: reqwest::StatusCode,
+) -> Result<(), ClientError> {
+    if actual == expected {
+        return Ok(());
+    }
+    Err(match actual.as_u16() {
+        401 | 403 => ClientError::PairingRequired,
+        404 | 410 | 412 => ClientError::MediaGone,
+        425 => ClientError::Preparing,
+        429 => ClientError::RateLimited,
+        408 | 500..=599 => ClientError::ServerUnavailable,
+        _ => ClientError::InvalidResponse,
+    })
+}
+pub(crate) async fn response<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
     expected: reqwest::StatusCode,
 ) -> Result<T, ClientError> {
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) {
-        return Err(ClientError::PairingRequired);
-    }
-    if response.status() != expected {
-        return Err(ClientError::InvalidResponse);
-    }
+    check_status(response.status(), expected)?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| ClientError::ServerUnavailable)?
     {
-        if bytes.len() + chunk.len() > 65536 {
+        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
             return Err(ClientError::InvalidResponse);
         }
         bytes.extend_from_slice(&chunk);
@@ -92,6 +109,20 @@ struct Saved {
     encrypted_token: Vec<u8>,
 }
 impl ServerConnection {
+    pub(crate) fn request(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+    ) -> Result<reqwest::RequestBuilder, ClientError> {
+        if url.origin() != self.base_url.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(self.http.request(method, url).bearer_auth(&self.token))
+    }
     pub async fn pair(base_url: Url, code: &str, device_name: &str) -> Result<Self, ClientError> {
         validate_origin(&base_url)?;
         if code.is_empty()

@@ -1,3 +1,5 @@
+mod browser;
+use browser::Browser;
 use dagaz_windows::{ClientError, ServerConnection};
 use gpui_kit::{
     component::{
@@ -30,6 +32,8 @@ pub struct Dagaz {
     busy: bool,
     message: String,
     error: bool,
+    browser: Browser,
+    settings: bool,
 }
 impl Dagaz {
     pub fn new(
@@ -45,6 +49,7 @@ impl Dagaz {
                 .placeholder("Одноразовый код")
                 .masked(true)
         });
+        let browser = Browser::new(window, cx, runtime.handle().clone());
         let name = cx.new(|cx| {
             let mut state = InputState::new(window, cx);
             state.set_value("Этот компьютер", window, cx);
@@ -76,8 +81,8 @@ impl Dagaz {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                if let Ok(outcome) = receive.try_recv() {
-                    if this
+                if let Ok(outcome) = receive.try_recv()
+                    && this
                         .update_in(cx, |this, window, cx| {
                             if let Some(address) = outcome.address {
                                 this.address
@@ -87,17 +92,29 @@ impl Dagaz {
                                 this.code
                                     .update(cx, |state, cx| state.set_value("", window, cx));
                             }
+                            let open_library =
+                                this.connection.is_none() && outcome.connection.is_some();
+                            if outcome.connection.is_none() {
+                                this.browser.reset();
+                            }
                             this.connection = outcome.connection;
                             this.message = outcome.message;
                             this.error = outcome.error;
                             this.busy = false;
+                            if open_library {
+                                this.settings = false;
+                                this.load_library(false, cx);
+                            }
                             cx.notify();
                         })
                         .is_err()
-                    {
-                        break;
-                    }
-                } else if this.upgrade().is_none() {
+                {
+                    break;
+                }
+                if this
+                    .update_in(cx, |this, _, cx| this.poll_player(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -114,6 +131,8 @@ impl Dagaz {
             busy: true,
             message: "Проверяем сохранённое подключение…".into(),
             error: false,
+            browser,
+            settings: false,
         }
     }
     fn pair(&mut self, cx: &mut Context<Self>) {
@@ -199,6 +218,9 @@ async fn check(connection: Arc<ServerConnection>) -> Outcome {
 }
 impl Render for Dagaz {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.connection.is_some() && !self.settings {
+            return self.render_library(cx).into_any_element();
+        }
         let muted = rgb(0x91a0b4);
         let accent = rgb(0x9ce6c6);
         let mut content = div()
@@ -229,11 +251,20 @@ impl Render for Dagaz {
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                 )
                 .child(
+                    Button::new("back-library")
+                        .label("К библиотеке")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
                     Button::new("pair-again")
                         .label("Привязать заново")
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connection = None;
+                            this.browser.reset();
                             this.message = "Введи новый одноразовый код.".into();
                             this.error = false;
                             cx.notify();
@@ -315,5 +346,6 @@ impl Render for Dagaz {
                     .p_6()
                     .child(content),
             )
+            .into_any_element()
     }
 }
