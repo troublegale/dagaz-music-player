@@ -148,13 +148,7 @@ impl ServerConnection {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let header = bytes.get(..24).ok_or(ClientError::InvalidArtwork)?;
-        if !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
-            || !header[16..24].as_chunks::<4>().0.iter().all(|value| {
-                let size = u32::from_be_bytes(*value);
-                (1..=256).contains(&size)
-            })
-        {
+        if !valid_thumbnail(&bytes) {
             return Err(ClientError::InvalidArtwork);
         }
         Ok(bytes)
@@ -326,6 +320,18 @@ impl ServerConnection {
             .map_err(|_| ClientError::ServerUnavailable)?;
         check_status(reply.status(), StatusCode::NO_CONTENT)
     }
+}
+
+pub(crate) fn valid_thumbnail(bytes: &[u8]) -> bool {
+    bytes.len() <= 1024 * 1024
+        && bytes.get(..24).is_some_and(|header| {
+            header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
+                && header[16..24]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|value| (1..=256).contains(&u32::from_be_bytes(*value)))
+        })
 }
 
 async fn playlist_reply(

@@ -307,13 +307,14 @@ impl Dagaz {
             .id("playlist-editor-entries")
             .max_h(px(150.))
             .overflow_y_scroll();
-        for (index, (_, title)) in form.entries.iter().enumerate() {
+        for (index, (id, title)) in form.entries.iter().enumerate() {
             rows = rows.child(
                 div()
                     .flex()
                     .gap_1()
                     .items_center()
                     .child(div().flex_1().child(title.clone()))
+                    .children(self.browser.offline.badge(*id, None))
                     .child(
                         Button::new(("playlist-up", index))
                             .label("Выше")

@@ -1,4 +1,5 @@
 use dagaz_protocol::Quality;
+use dagaz_windows::downloads::resolve_download;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -15,20 +16,11 @@ fn shared_download_quality_contract() {
         "../../../fixtures/contract/download-policy.json"
     ))
     .unwrap();
-    let rank = |q| match q {
-        Quality::Original => 0,
-        Quality::High => 1,
-        Quality::Low => 2,
-    };
     assert!(cases.len() >= 6);
     for case in cases {
         assert_eq!(
             case.reuse,
-            if case.force {
-                case.existing == case.requested
-            } else {
-                rank(case.existing) <= rank(case.requested)
-            }
+            resolve_download(Some(case.existing), case.requested, case.force)
         );
     }
 }

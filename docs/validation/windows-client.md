@@ -62,3 +62,25 @@ playlist create, rename, delete and 105 ordered occurrences across two pages.
 Catalog rows are virtualized and cover images load asynchronously. Manual
 keyboard navigation, Explorer drag-and-drop and visual inspection of the
 connected editor remain to be checked on the actual window.
+
+## W3 offline library
+
+The Windows client stores the catalog, sync cursor, completed selections and
+partial transfers in a SQLite database scoped to the paired server address.
+Offline search uses the saved media and cached thumbnails. A separate disk
+cache evicts streamed ranges at 1 GiB and removes matching ranges when a
+download completes.
+
+The RustFS fixture covers an interrupted download resumed after reopening the
+store, shared copies across a track, playlist and album, and refresh after a
+tag edit at a lower selection quality. It verifies that removing a selection
+preserves other references and that deleting a track on the server removes
+its partial file while the completed file, thumbnail and playlist snapshot
+remain available after server shutdown. The local storage test covers a
+corrupted replacement and a failed file rename, with the old copy still
+readable in both cases. The native audio test also plays the saved MP3 from
+a local file after shutting down its loopback server.
+
+The cold-start fixture exercises the persisted store with the server stopped.
+The full offline window interaction, a physically full disk, and the 1 GiB
+cache under sustained playback remain for release verification.

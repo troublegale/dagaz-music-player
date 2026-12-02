@@ -316,7 +316,14 @@ async fn user_pause_survives_reconnect_and_seek() {
     .unwrap();
 
     let next = Uuid::new_v4();
-    player.prefetch(connection, &Track { id: next, ..track }, Quality::Original);
+    player.prefetch(
+        connection,
+        &Track {
+            id: next,
+            ..track.clone()
+        },
+        Quality::Original,
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         while !fixture.requested_tracks.lock().unwrap().contains(&next) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -329,4 +336,13 @@ async fn user_pause_survives_reconnect_and_seek() {
     player.stop();
     wait(&mut status, AudioState::Stopped).await;
     server.abort();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("download.audio");
+    tokio::fs::write(&file, fixture.bytes.as_slice())
+        .await
+        .unwrap();
+    player.prepare_local(track, file);
+    wait(&mut status, AudioState::Playing).await;
+    player.stop();
+    wait(&mut status, AudioState::Stopped).await;
 }

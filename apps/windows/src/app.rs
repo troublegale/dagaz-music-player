@@ -60,7 +60,12 @@ impl Dagaz {
         let task_profile = profile.clone();
         runtime.spawn(async move {
             let outcome = match ServerConnection::restore(&task_profile) {
-                Ok(Some(connection)) => check(Arc::new(connection)).await,
+                Ok(Some(connection)) => Outcome {
+                    address: Some(connection.base_url().as_str().into()),
+                    connection: Some(Arc::new(connection)),
+                    message: String::new(),
+                    error: false,
+                },
                 Ok(None) => Outcome {
                     connection: None,
                     address: None,
@@ -103,6 +108,7 @@ impl Dagaz {
                             this.busy = false;
                             if open_library {
                                 this.settings = false;
+                                this.open_offline(cx);
                                 this.load_library(false, cx);
                             }
                             cx.notify();
@@ -201,12 +207,6 @@ async fn check(connection: Arc<ServerConnection>) -> Outcome {
             address,
             message: "Подключено".into(),
             error: false,
-        },
-        Err(ClientError::PairingRequired) => Outcome {
-            connection: None,
-            address,
-            message: ClientError::PairingRequired.to_string(),
-            error: true,
         },
         Err(error) => Outcome {
             connection: Some(connection),

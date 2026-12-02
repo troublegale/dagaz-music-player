@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub const RANGE_BYTES: usize = 512 * 1024;
 
 pub struct RangeReader {
+    cache: Option<crate::downloads::OfflineStore>,
     connection: Arc<ServerConnection>,
     media: MediaDescriptor,
     runtime: Handle,
@@ -27,6 +28,10 @@ pub struct RangeReader {
 }
 
 impl RangeReader {
+    #[cfg(feature = "ui")]
+    pub(crate) fn set_cache(&mut self, cache: crate::downloads::OfflineStore) {
+        self.cache = Some(cache);
+    }
     #[cfg(feature = "ui")]
     pub(crate) fn prime(&mut self, bytes: Vec<u8>) {
         let next = bytes.len() as u64;
@@ -45,6 +50,7 @@ impl RangeReader {
         failed: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            cache: None,
             connection,
             media,
             runtime,
@@ -64,10 +70,16 @@ impl RangeReader {
         let connection = self.connection.clone();
         let media = self.media.clone();
         let cancel = self.cancel.clone();
+        let cache = self.cache.clone();
         self.pending = Some((offset, self.runtime.spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => Err(io::Error::other("Playback cancelled")),
-                result = retry_network(|| connection.audio_range(&media, offset, RANGE_BYTES)) => result.map_err(io::Error::other)
+                result = async {
+                    if let Some(cache) = &cache && let Some(bytes) = cache.cached_range(&media, offset).await { return Ok(bytes); }
+                    let bytes = retry_network(|| connection.audio_range(&media, offset, RANGE_BYTES)).await.map_err(io::Error::other)?;
+                    if let Some(cache) = &cache { cache.cache_range(&media, offset, &bytes).await; }
+                    Ok(bytes)
+                } => result
             }
         })));
     }

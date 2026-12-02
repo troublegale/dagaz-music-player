@@ -7,6 +7,187 @@ use dagaz_windows::{ClientError, ServerConnection, UploadDraft};
 use uuid::Uuid;
 
 #[tokio::test]
+async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
+    use dagaz_protocol::{ManifestCreate, SelectionKind};
+    use dagaz_windows::downloads::{DownloadMode, OfflineStore};
+    use tokio_util::sync::CancellationToken;
+
+    let server = TestServer::spawn().await;
+    let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+    let connection = ServerConnection::pair(server.url.parse().unwrap(), &code, "Windows offline")
+        .await
+        .unwrap();
+    let track = common::audio::import(&server, "tone.flac").await;
+    let playlist = connection
+        .create_playlist("Метро".into(), Uuid::new_v4())
+        .await
+        .unwrap();
+    let playlist = connection
+        .replace_playlist(&playlist, vec![track.id, track.id], Uuid::new_v4())
+        .await
+        .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let origin = connection.base_url().as_str().to_owned();
+    let store = OfflineStore::open(profile.path(), &origin).await.unwrap();
+    store.sync(&connection).await.unwrap();
+    let one = Uuid::new_v4();
+    let two = Uuid::new_v4();
+    let media = connection
+        .media(track.id, track.revision, Quality::Original)
+        .await
+        .unwrap();
+    let first_bytes = connection.audio_range(&media, 0, 17).await.unwrap();
+    let part = store.partial_path(&media).unwrap();
+    tokio::fs::write(&part, first_bytes).await.unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        store
+            .download(
+                &connection,
+                one,
+                "Метро",
+                ManifestCreate {
+                    kind: SelectionKind::Track,
+                    id: track.id,
+                    quality: Quality::Original,
+                },
+                DownloadMode::Save,
+                cancelled
+            )
+            .await
+            .is_err()
+    );
+    drop(store);
+    let store = OfflineStore::open(profile.path(), &origin).await.unwrap();
+    assert_eq!(store.pending().await.unwrap().unwrap().0, one);
+    assert!(store.partial_tracks().await.contains(&track.id));
+    for (selection, kind, id, quality) in [
+        (one, SelectionKind::Track, track.id, Quality::Original),
+        (two, SelectionKind::Playlist, playlist.id, Quality::Low),
+    ] {
+        store
+            .download(
+                &connection,
+                selection,
+                "Метро",
+                ManifestCreate { kind, id, quality },
+                DownloadMode::Save,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let original = store.ready(track.id).await.unwrap().unwrap();
+    assert_eq!(original.quality, Quality::Original);
+    assert!(!part.exists());
+    store.remove_selection(one).await.unwrap();
+    assert_eq!(
+        store.ready(track.id).await.unwrap().unwrap().path,
+        original.path
+    );
+    let cover = profile.path().join("cover.png");
+    tokio::fs::write(
+        &cover,
+        include_bytes!("../../../fixtures/artwork/cover.png"),
+    )
+    .await
+    .unwrap();
+    let artwork = connection.upload_artwork(&cover).await.unwrap();
+    let job = connection
+        .edit_metadata(
+            vec![TrackRevision {
+                track_id: track.id,
+                expected_revision: track.revision,
+            }],
+            MetadataPatch {
+                title: Patch::Set("Ночной маршрут".into()),
+                album: Patch::Set("По дороге".into()),
+                artwork_id: Patch::Set(artwork),
+                ..Default::default()
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(job.status, JobStatus::Succeeded));
+    store.sync(&connection).await.unwrap();
+    let updated = connection.track(track.id).await.unwrap();
+    assert_eq!(
+        store.search("НОЧНОЙ").await.unwrap()[0].media.revision,
+        track.revision
+    );
+    store
+        .download(
+            &connection,
+            two,
+            "Метро",
+            ManifestCreate {
+                kind: SelectionKind::Playlist,
+                id: playlist.id,
+                quality: Quality::Low,
+            },
+            DownloadMode::Refresh,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let refreshed = store.ready(track.id).await.unwrap().unwrap();
+    assert_eq!(refreshed.quality, Quality::Original);
+    assert_eq!(refreshed.revision, updated.revision);
+    let album = Uuid::new_v4();
+    store
+        .download(
+            &connection,
+            album,
+            "По дороге",
+            ManifestCreate {
+                kind: SelectionKind::Album,
+                id: updated.album_id.unwrap(),
+                quality: Quality::Low,
+            },
+            DownloadMode::Save,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.ready(track.id).await.unwrap().unwrap().path,
+        refreshed.path
+    );
+    store.remove_selection(album).await.unwrap();
+    let part = store
+        .partial_path(
+            &connection
+                .media(updated.id, updated.revision, Quality::Original)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    tokio::fs::write(&part, b"partial").await.unwrap();
+    connection
+        .delete_track(&updated, Uuid::new_v4())
+        .await
+        .unwrap();
+    store.sync(&connection).await.unwrap();
+    assert!(!part.exists());
+    drop(store);
+    server.finish().await;
+    let reopened = OfflineStore::open(profile.path(), &origin).await.unwrap();
+    let results = reopened.search("НОЧНОЙ").await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].deleted);
+    assert_eq!(reopened.selection_tracks(two).await.unwrap().len(), 2);
+    assert!(reopened.cover(artwork).await.is_some());
+    assert!(
+        !tokio::fs::read(&results[0].media.path)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn windows_upload_search_and_read_revision() {
     let mut server = TestServer::spawn().await;
     server.restart().await;

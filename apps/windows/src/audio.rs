@@ -5,7 +5,8 @@ use crate::{
 use dagaz_protocol::{MediaDescriptor, Quality, Track};
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use std::{
-    io::BufReader,
+    io::{BufReader, Read, Seek},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -37,10 +38,21 @@ pub struct AudioStatus {
 
 #[derive(Clone)]
 struct TrackRequest {
-    connection: Arc<ServerConnection>,
+    source: AudioInput,
     track: Track,
     quality: Quality,
 }
+
+#[derive(Clone)]
+enum AudioInput {
+    Online(
+        Arc<ServerConnection>,
+        Option<crate::downloads::OfflineStore>,
+    ),
+    Local(PathBuf),
+}
+trait AudioRead: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> AudioRead for T {}
 
 type WarmBytes = (MediaDescriptor, Vec<u8>);
 struct Warmup {
@@ -98,6 +110,28 @@ impl AudioPlayer {
     }
 
     pub fn prepare(&self, connection: Arc<ServerConnection>, track: Track, quality: Quality) {
+        self.prepare_cached(connection, track, quality, None);
+    }
+    pub fn prepare_local(&self, track: Track, path: PathBuf) {
+        self.paused.store(false, Ordering::Relaxed);
+        self.warmup.lock().expect("prefetch lock").take();
+        self.start(
+            TrackRequest {
+                source: AudioInput::Local(path),
+                track,
+                quality: Quality::Original,
+            },
+            Duration::ZERO,
+            None,
+        );
+    }
+    pub fn prepare_cached(
+        &self,
+        connection: Arc<ServerConnection>,
+        track: Track,
+        quality: Quality,
+        cache: Option<crate::downloads::OfflineStore>,
+    ) {
         self.paused.store(false, Ordering::Relaxed);
         let warmup = self
             .warmup
@@ -107,7 +141,7 @@ impl AudioPlayer {
             .filter(|warm| warm.track == (track.id, track.revision, quality));
         self.start(
             TrackRequest {
-                connection,
+                source: AudioInput::Online(connection, cache),
                 track,
                 quality,
             },
@@ -191,7 +225,7 @@ fn run(
         match commands.recv_timeout(Duration::from_millis(100)) {
             Ok(Command::Prepare(request, offset, cancel, mut warmup)) => {
                 let TrackRequest {
-                    connection,
+                    source,
                     track,
                     quality,
                 } = *request;
@@ -210,39 +244,53 @@ fn run(
                 let waiting = Arc::new(AtomicBool::new(false));
                 let failed = Arc::new(AtomicBool::new(false));
                 let result = (|| -> Result<Player, Box<dyn std::error::Error>> {
-                    let prepared = warmup
-                        .as_mut()
-                        .filter(|warm| warm.task.is_finished())
-                        .and_then(|warm| runtime.block_on(&mut warm.task).ok().flatten());
-                    drop(warmup.take());
-                    let (media, initial) = if let Some((media, bytes)) = prepared {
-                        (media, Some(bytes))
-                    } else {
-                        (runtime.block_on(async {
-                        tokio::select! {
-                            _ = cancel.cancelled() => Err(crate::ClientError::MediaGone),
-                            result = retry_network(|| async {
-                                let result = connection.media(track.id, track.revision, quality).await;
-                                if let Err(error @ (crate::ClientError::Preparing | crate::ClientError::ServerUnavailable | crate::ClientError::RateLimited)) = &result {
-                                    status.send_modify(|current| { current.state = AudioState::Waiting; current.error = Some(error.to_string()); });
-                                }
-                                result
-                            }) => result
+                    let (reader, length): (Box<dyn AudioRead>, u64) = match source {
+                        AudioInput::Local(path) => {
+                            let file = std::fs::File::open(path)?;
+                            let length = file.metadata()?.len();
+                            (Box::new(file), length)
                         }
-                    })?, None)
+                        AudioInput::Online(connection, cache) => {
+                            let prepared = warmup
+                                .as_mut()
+                                .filter(|warm| warm.task.is_finished())
+                                .and_then(|warm| runtime.block_on(&mut warm.task).ok().flatten());
+                            drop(warmup.take());
+                            let (media, initial) = if let Some((media, bytes)) = prepared {
+                                (media, Some(bytes))
+                            } else {
+                                let media = runtime.block_on(async {
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => Err(crate::ClientError::MediaGone),
+                                        result = retry_network(|| async {
+                                            let result = connection.media(track.id, track.revision, quality).await;
+                                            if let Err(error @ (crate::ClientError::Preparing | crate::ClientError::ServerUnavailable | crate::ClientError::RateLimited)) = &result {
+                                                status.send_modify(|current| { current.state = AudioState::Waiting; current.error = Some(error.to_string()); });
+                                            }
+                                            result
+                                        }) => result
+                                    }
+                                })?;
+                                (media, None)
+                            };
+                            let length = media.byte_length as u64;
+                            let mut reader = RangeReader::new(
+                                connection,
+                                media,
+                                runtime.clone(),
+                                cancel.clone(),
+                                waiting.clone(),
+                                failed.clone(),
+                            );
+                            if let Some(bytes) = initial {
+                                reader.prime(bytes);
+                            }
+                            if let Some(cache) = cache {
+                                reader.set_cache(cache);
+                            }
+                            (Box::new(reader), length)
+                        }
                     };
-                    let length = media.byte_length as u64;
-                    let mut reader = RangeReader::new(
-                        connection,
-                        media,
-                        runtime.clone(),
-                        cancel.clone(),
-                        waiting.clone(),
-                        failed.clone(),
-                    );
-                    if let Some(bytes) = initial {
-                        reader.prime(bytes);
-                    }
                     let mut decoder = Decoder::builder()
                         .with_data(BufReader::new(reader))
                         .with_byte_len(length)

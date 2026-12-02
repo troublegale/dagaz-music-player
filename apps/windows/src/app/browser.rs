@@ -5,8 +5,11 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use tokio::sync::watch;
 use uuid::Uuid;
 mod management;
+mod offline;
 mod system_media;
+use dagaz_protocol::SelectionKind;
 use management::Management;
+use offline::OfflineView;
 use souvlaki::MediaControlEvent;
 use system_media::SystemMedia;
 
@@ -16,6 +19,7 @@ enum Section {
     Albums,
     Artists,
     Playlists,
+    Offline,
     Album(Uuid),
     Artist(Uuid),
 }
@@ -43,6 +47,7 @@ pub(super) struct Browser {
     request: u64,
     message: String,
     management: Management,
+    offline: OfflineView,
     playlists: Vec<Playlist>,
     covers: std::collections::BTreeMap<Uuid, Option<Arc<Image>>>,
     cover_pending: std::collections::HashSet<Uuid>,
@@ -68,7 +73,9 @@ impl Browser {
             cx.new(|cx| InputState::new(window, cx).placeholder("Трек, альбом или исполнитель"));
         cx.subscribe_in(&search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.browser.section = Section::Tracks;
+                if this.browser.section != Section::Offline {
+                    this.browser.section = Section::Tracks;
+                }
                 this.load_library(false, cx);
             }
         })
@@ -87,6 +94,7 @@ impl Browser {
             request: 0,
             message: String::new(),
             management: Management::new(window, cx),
+            offline: OfflineView::default(),
             playlists: vec![],
             covers: Default::default(),
             cover_pending: Default::default(),
@@ -116,6 +124,7 @@ impl Browser {
         self.cursor = None;
         self.loading = false;
         self.management.reset();
+        self.offline = OfflineView::default();
         self.playlists.clear();
         self.covers.clear();
         self.cover_pending.clear();
@@ -141,6 +150,10 @@ impl Browser {
 
 impl Dagaz {
     pub(super) fn load_library(&mut self, append: bool, cx: &mut Context<Self>) {
+        if self.browser.section == Section::Offline {
+            self.load_saved(self.browser.offline.group, cx);
+            return;
+        }
         let Some(connection) = self.connection.clone() else {
             return;
         };
@@ -227,6 +240,7 @@ impl Dagaz {
                 match result {
                     Ok((rows, cursor)) => {
                         this.library_reachable(true);
+                        this.browser.message.clear();
                         this.browser.cursor = cursor;
                         if !append {
                             this.browser.tracks.clear();
@@ -246,6 +260,13 @@ impl Dagaz {
                             ClientError::ServerUnavailable | ClientError::PairingRequired
                         ) {
                             this.library_reachable(false);
+                            if !append
+                                && this.browser.tracks.is_empty()
+                                && this.browser.groups.is_empty()
+                                && this.browser.playlists.is_empty()
+                            {
+                                this.select_offline(cx);
+                            }
                         }
                         this.browser.message = error.to_string();
                     }
@@ -270,24 +291,36 @@ impl Dagaz {
         self.play_queue(cx);
     }
     fn play_queue(&mut self, cx: &mut Context<Self>) {
-        if let Some(connection) = &self.connection
-            && let Some(track) = self
-                .browser
-                .order
-                .get(self.browser.index)
-                .and_then(|&index| self.browser.queue.get(index))
+        if let Some(track) = self
+            .browser
+            .order
+            .get(self.browser.index)
+            .and_then(|&index| self.browser.queue.get(index))
         {
             self.browser.was_playing = false;
-            self.browser
-                .player
-                .prepare(connection.clone(), track.clone(), self.browser.quality);
+            if let Some(saved) = self.browser.offline.rows.get(&track.id) {
+                self.browser
+                    .player
+                    .prepare_local(track.clone(), saved.media.path.clone());
+            } else if let Some(connection) = &self.connection {
+                self.browser.player.prepare_cached(
+                    connection.clone(),
+                    track.clone(),
+                    self.browser.quality,
+                    self.browser.offline.store.clone(),
+                );
+            }
             let next = self.browser.order.get(self.browser.index + 1).or_else(|| {
                 self.browser
                     .repeat
                     .then(|| self.browser.order.first())
                     .flatten()
             });
-            if let Some(next) = next.and_then(|&index| self.browser.queue.get(index)) {
+            if let Some(next) = next.and_then(|&index| self.browser.queue.get(index))
+                && let Some(connection) = &self.connection
+                && self.browser.section != Section::Offline
+                && !self.browser.offline.rows.contains_key(&next.id)
+            {
                 self.browser
                     .player
                     .prefetch(connection.clone(), next, self.browser.quality);
@@ -419,6 +452,7 @@ impl Dagaz {
 
     pub(super) fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.browser.status.borrow().clone();
+        let offline = self.browser.section == Section::Offline;
         let count =
             self.browser.tracks.len() + self.browser.groups.len() + self.browser.playlists.len();
         let list = if count == 0 {
@@ -464,10 +498,16 @@ impl Dagaz {
             categories = categories.child(Button::new(("section", index)).label(label).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.browser.section = section;
+                    this.update_local_catalog(cx);
                     this.load_library(false, cx);
                 }),
             ));
         }
+        categories = categories.child(
+            Button::new("downloaded")
+                .label("Скачанное")
+                .on_click(cx.listener(|this, _, _, cx| this.select_offline(cx))),
+        );
         let mut quality = div().flex().items_center().gap_2().child("Качество");
         for (index, (label, profile)) in [
             ("Оригинал", Quality::Original),
@@ -491,7 +531,9 @@ impl Dagaz {
         div()
             .size_full()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.upload_paths(paths.0.to_vec(), cx);
+                if this.browser.section != Section::Offline {
+                    this.upload_paths(paths.0.to_vec(), cx);
+                }
             }))
             .flex()
             .flex_col()
@@ -509,7 +551,9 @@ impl Dagaz {
                     .child(div().flex_1().child(Input::new(&self.browser.search)))
                     .child(Button::new("search").label("Найти").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.browser.section = Section::Tracks;
+                            if this.browser.section != Section::Offline {
+                                this.browser.section = Section::Tracks;
+                            }
                             this.load_library(false, cx);
                         },
                     )))
@@ -523,14 +567,15 @@ impl Dagaz {
                     ),
             )
             .child(categories)
-            .child(self.management_actions(cx))
-            .child(quality)
+            .children((!offline).then(|| self.management_actions(cx)))
+            .children((!offline).then_some(quality))
+            .child(self.offline_panel(cx))
             .child(if self.browser.loading {
                 "Загрузка библиотеки…".into()
             } else {
                 self.browser.message.clone()
             })
-            .child(self.management_panel(cx))
+            .children((!offline).then(|| self.management_panel(cx)))
             .child(list)
             .children(more)
             .child(self.transport(&status, cx))
@@ -550,6 +595,8 @@ impl Dagaz {
                 track.artist.as_deref().unwrap_or("Неизвестный исполнитель")
             );
             let cover = track.artwork_id.and_then(|id| self.cover(id, cx));
+            let offline = self.browser.displayed_section == Section::Offline;
+            let badge = self.browser.offline.badge(track.id, Some(track.revision));
             return row
                 .child(
                     div()
@@ -561,7 +608,17 @@ impl Dagaz {
                         .label(label)
                         .on_click(cx.listener(move |this, _, _, cx| this.start_track(index, cx))),
                 )
-                .child(self.track_actions(&track, cx))
+                .children(badge)
+                .children((!offline).then(|| {
+                    self.offline_button(
+                        SelectionKind::Track,
+                        track.id,
+                        track.title.as_ref().unwrap_or(&track.filename).clone(),
+                        index,
+                        cx,
+                    )
+                }))
+                .children((!offline).then(|| self.track_actions(&track, cx)))
                 .into_any_element();
         }
         let offset = index - self.browser.tracks.len();
@@ -580,6 +637,15 @@ impl Dagaz {
                             this.load_library(false, cx);
                         })),
                 )
+                .children(matches!(section, Section::Album(_)).then(|| {
+                    self.offline_button(
+                        SelectionKind::Album,
+                        group.id,
+                        group.name.clone(),
+                        index,
+                        cx,
+                    )
+                }))
                 .into_any_element();
         }
         if let Some(playlist) = self
@@ -605,6 +671,13 @@ impl Dagaz {
                         .label("Играть")
                         .on_click(cx.listener(move |this, _, _, cx| this.play_playlist(id, cx))),
                 )
+                .child(self.offline_button(
+                    SelectionKind::Playlist,
+                    id,
+                    playlist.name.clone(),
+                    index,
+                    cx,
+                ))
                 .into_any_element();
         }
         row.into_any_element()
@@ -619,11 +692,21 @@ impl Dagaz {
             return None;
         }
         let device = connection.device_id();
-        let task = self
-            .runtime
-            .spawn(async move { connection.cover_thumbnail(id).await });
+        let store = self.browser.offline.store.clone();
+        let offline = self.browser.section == Section::Offline;
+        let task = self.runtime.spawn(async move {
+            if let Some(store) = store
+                && let Some(bytes) = store.cover(id).await
+            {
+                return Some(bytes);
+            }
+            if offline {
+                return None;
+            }
+            connection.cover_thumbnail(id).await.ok()
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await.ok().and_then(Result::ok);
+            let result = task.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
                 if this
                     .connection
