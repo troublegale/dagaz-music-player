@@ -185,13 +185,14 @@ pub(crate) async fn devices(
             "android" => Platform::Android,
             _ => return Err(AppError::internal("Invalid device platform in database")),
         };
+        let id = id
+            .parse()
+            .map_err(|_| AppError::internal("Invalid device identity in database"))?;
         items.push(Device {
-            id: id
-                .parse()
-                .map_err(|_| AppError::internal("Invalid device identity in database"))?,
+            id,
             device_name,
             platform,
-            online: false,
+            online: state.events.online(id).await,
         });
     }
     let next_cursor = if more {
@@ -204,14 +205,11 @@ pub(crate) async fn devices(
 
 pub(crate) async fn revoke(
     State(state): State<Arc<AppState>>,
+    Extension(Identity(actor)): Extension<Identity>,
     path: Result<Path<Uuid>, PathRejection>,
 ) -> Result<StatusCode, AppError> {
     let Path(id) = path.map_err(|_| AppError::invalid("Invalid device ID"))?;
-    sqlx::query("UPDATE devices SET revoked_at=COALESCE(revoked_at,?) WHERE id=?")
-        .bind(now()?)
-        .bind(id.to_string())
-        .execute(&state.db)
-        .await?;
+    crate::playback::revoke(&state, actor, id, now()?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -274,6 +274,7 @@ async fn mutate(
     }
     operations::remember(&mut tx, device, &route, &key, &fingerprint, &id.to_string()).await?;
     tx.commit().await?;
+    sync::notify(state);
     Ok(result)
 }
 async fn remove_track(

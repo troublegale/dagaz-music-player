@@ -11,6 +11,12 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub(crate) fn notify(state: &AppState) {
+    state
+        .events
+        .send(None, crate::events::Event::CatalogChanged);
+}
+
 pub(crate) async fn initialize(db: &SqlitePool) -> Result<(), AppError> {
     sqlx::query(
         "INSERT OR IGNORE INTO server_meta(key,value) VALUES('generation',?),('sync_floor','0')",

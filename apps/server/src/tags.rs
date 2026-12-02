@@ -177,6 +177,7 @@ async fn submit(
     remember(&mut tx, device, &route, &key, &fingerprint, &id).await?;
     tx.commit().await?;
     state.job_notify.notify_one();
+    crate::events::job_changed(state, &id);
     Ok((
         StatusCode::ACCEPTED,
         Json(crate::jobs::load(state, &id).await?),

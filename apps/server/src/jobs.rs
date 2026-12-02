@@ -460,6 +460,7 @@ pub async fn run_jobs(
         }
         let job:Option<JobRow>=sqlx::query_as("UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=(SELECT id FROM jobs WHERE status='queued' AND not_before<=? ORDER BY CASE WHEN kind='transcode' THEN 1 ELSE 0 END,rowid LIMIT 1) RETURNING *").bind(crate::unix_time()?).fetch_optional(&state.db).await?;
         if let Some(job) = job {
+            crate::events::job_changed(&state, &job.id);
             let result = if job.kind == "import" {
                 import(&state, &job).await
             } else if job.kind == "transcode" {
@@ -511,7 +512,10 @@ pub async fn run_jobs(
                     }
                 }
                 tx.commit().await?;
+            } else if job.kind == "import" || job.kind == "retag" {
+                crate::sync::notify(&state);
             }
+            crate::events::job_changed(&state, &job.id);
         } else {
             tokio::select! {
                 changed=shutdown.changed()=>{if changed.is_err(){return Ok(());}},

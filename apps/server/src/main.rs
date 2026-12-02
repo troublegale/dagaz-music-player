@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("Dagaz listening on {}", listener.local_addr()?);
     let (stop_send, mut stop) = tokio::sync::watch::channel(false);
-    let mut worker = tokio::spawn(run_jobs(state, stop.clone()));
+    let mut worker = tokio::spawn(run_jobs(state.clone(), stop.clone()));
     let http_stop = stop_send.clone();
     let mut server = tokio::spawn(async move {
         axum::serve(
@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_graceful_shutdown(async move {
             tokio::select! {_=shutdown_signal()=>{let _=http_stop.send(true);},_=stop.changed()=>{}}
+            state.close_event_streams();
         })
         .await
     });

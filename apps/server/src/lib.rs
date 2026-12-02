@@ -1,11 +1,13 @@
 mod artworks;
 mod auth;
 mod config;
+mod events;
 mod jobs;
 mod library;
 mod manifests;
 mod media;
 mod operations;
+mod playback;
 mod playlists;
 mod qualities;
 mod sync;
@@ -33,11 +35,17 @@ pub struct AppState {
     pub config: Config,
     limits: auth::RateLimits,
     job_notify: tokio::sync::Notify,
+    playback_lock: tokio::sync::Mutex<()>,
+    events: events::Events,
     media_slots: Arc<tokio::sync::Semaphore>,
     artwork_slots: tokio::sync::Semaphore,
     active_reads: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 impl AppState {
+    pub fn close_event_streams(&self) {
+        self.events.shutdown.cancel();
+    }
+
     pub fn active_media_reads(&self) -> Result<usize, AppError> {
         self.active_reads
             .lock()
@@ -182,12 +190,15 @@ pub async fn open_state(
     tokio::fs::create_dir_all(config.data_dir.join("staging")).await?;
     sync::initialize(&db).await?;
     library::backfill(&db).await?;
+    playback::initialize(&db).await?;
     Ok(Arc::new(AppState {
         db,
         s3,
         config,
         limits: auth::RateLimits::default(),
         job_notify: tokio::sync::Notify::new(),
+        playback_lock: tokio::sync::Mutex::new(()),
+        events: events::Events::default(),
         media_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         artwork_slots: tokio::sync::Semaphore::new(1),
         active_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -198,6 +209,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/devices", get(auth::devices))
         .route("/devices/{id}", delete(auth::revoke))
+        .route("/events", get(events::upgrade))
+        .route("/playback", get(playback::get))
+        .route(
+            "/playback/commands",
+            post(playback::command).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/playback/reports", post(playback::report))
+        .route("/playback/acks", post(playback::ack))
         .route("/uploads", post(uploads::create))
         .route(
             "/uploads/{id}",

@@ -335,6 +335,7 @@ pub(crate) async fn complete(
     remember(&mut tx, device.0, &route, &key, "", &job).await?;
     tx.commit().await?;
     state.job_notify.notify_one();
+    crate::events::job_changed(&state, &job);
     Ok((
         StatusCode::ACCEPTED,
         Json(crate::jobs::load(&state, &job).await?),
