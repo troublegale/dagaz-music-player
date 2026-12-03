@@ -326,8 +326,9 @@ async fn failed(
 }
 
 async fn require_tracks(db: &mut SqliteConnection, queue: &[Uuid]) -> Result<(), AppError> {
+    // Paired devices may still play verified local copies of deleted tracks.
     let missing: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM json_each(?) q LEFT JOIN tracks t ON t.id=q.value AND t.deleted=0 WHERE t.id IS NULL)"
+        "SELECT EXISTS(SELECT 1 FROM json_each(?) q LEFT JOIN tracks t ON t.id=q.value WHERE t.id IS NULL)"
     ).bind(serde_json::to_string(queue)?).fetch_one(db).await?;
     if missing {
         return Err(AppError::invalid("Queue includes an unavailable track"));

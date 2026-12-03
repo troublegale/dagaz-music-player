@@ -7,6 +7,311 @@ use dagaz_windows::{ClientError, ServerConnection, UploadDraft};
 use uuid::Uuid;
 
 #[tokio::test]
+async fn windows_playback_transport_follows_server_handoff() {
+    use dagaz_protocol::{
+        AckPhase, PlaybackAck, PlaybackAction, PlaybackCommand, QueueUpdate, Repeat,
+    };
+    use dagaz_windows::playback::{PlaybackController, PlaybackEvent, PlaybackMessage, Reconcile};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    async fn receive(
+        events: &mut mpsc::Receiver<PlaybackMessage>,
+        condition: impl Fn(&PlaybackEvent) -> bool,
+    ) -> PlaybackEvent {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let PlaybackMessage::Event(event) = events.recv().await.unwrap()
+                    && condition(&event)
+                {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let server = TestServer::spawn().await;
+    let track = common::audio::import_bytes(
+        &server,
+        "handoff.mp3",
+        common::audio::fixture("profiles/high.mp3"),
+    )
+    .await;
+    let mut connections = Vec::new();
+    let mut events = Vec::new();
+    let cancel = CancellationToken::new();
+    for name in ["Source PC", "Target PC"] {
+        let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+        let connection = Arc::new(
+            ServerConnection::pair(server.url.parse().unwrap(), &code, name)
+                .await
+                .unwrap(),
+        );
+        let (send, mut receive_events) = mpsc::channel(16);
+        tokio::spawn(connection.clone().playback_events(send, cancel.clone()));
+        receive(&mut receive_events, |event| {
+            matches!(event, PlaybackEvent::PlaybackState { .. })
+        })
+        .await;
+        connections.push(connection);
+        events.push(receive_events);
+    }
+    let source = &connections[0];
+    let target = &connections[1];
+    assert!(
+        target
+            .playback_devices()
+            .await
+            .unwrap()
+            .iter()
+            .any(|device| device.id == source.device_id() && device.online)
+    );
+
+    let playing = source
+        .playback_command(&PlaybackCommand {
+            operation_id: Uuid::new_v4(),
+            expected_epoch: source.playback_state().await.unwrap().epoch,
+            action: PlaybackAction::PlayHere(QueueUpdate {
+                queue: vec![track.id, track.id],
+                play_order: vec![1, 0],
+                queue_index: Some(1),
+                position_ms: 0,
+                repeat: Repeat::Off,
+                shuffle_seed: Some(17),
+            }),
+        })
+        .await
+        .unwrap();
+    let request = PlaybackCommand {
+        operation_id: Uuid::new_v4(),
+        expected_epoch: playing.epoch,
+        action: PlaybackAction::Transfer {
+            target_device_id: target.device_id(),
+        },
+    };
+    target.playback_command(&request).await.unwrap();
+    let PlaybackEvent::Prepare {
+        operation_id,
+        epoch,
+        state,
+    } = receive(&mut events[1], |event| {
+        matches!(event, PlaybackEvent::Prepare { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(operation_id, request.operation_id);
+    assert_eq!(state.play_order, vec![1, 0]);
+    target
+        .playback_ack(&PlaybackAck {
+            operation_id,
+            epoch,
+            phase: AckPhase::Ready,
+            position_ms: None,
+            error: None,
+        })
+        .await
+        .unwrap();
+    let PlaybackEvent::Stop {
+        operation_id,
+        epoch,
+    } = receive(&mut events[0], |event| {
+        matches!(event, PlaybackEvent::Stop { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        source.playback_state().await.unwrap().owner_device_id,
+        Some(source.device_id())
+    );
+    source
+        .playback_ack(&PlaybackAck {
+            operation_id,
+            epoch,
+            phase: AckPhase::Stopped,
+            position_ms: Some(900),
+            error: None,
+        })
+        .await
+        .unwrap();
+    let PlaybackEvent::Start {
+        operation_id,
+        epoch,
+        state,
+    } = receive(&mut events[1], |event| {
+        matches!(event, PlaybackEvent::Start { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    let mut controller = PlaybackController::new(target.device_id());
+    assert_eq!(
+        controller.reconcile(target.playback_state().await.unwrap()),
+        Reconcile::Apply
+    );
+    assert!(controller.accept_start(operation_id, &state));
+    assert!(!controller.accept_start(operation_id, &state));
+    let final_state = target
+        .playback_ack(&PlaybackAck {
+            operation_id,
+            epoch,
+            phase: AckPhase::Started,
+            position_ms: None,
+            error: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(final_state.position_ms, 900);
+    assert_eq!(final_state.queue_index, Some(1));
+    assert_eq!(final_state.play_order, vec![1, 0]);
+    assert!(!final_state.paused);
+    assert_eq!(final_state.owner_device_id, Some(target.device_id()));
+    cancel.cancel();
+    server.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires DAGAZ_WINDOWS_TEST_EXE and a Windows audio device"]
+async fn windows_native_handoff_between_profiles() {
+    use dagaz_protocol::{PlaybackAction, PlaybackCommand, PlaybackState, QueueUpdate, Repeat};
+    use std::{
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+
+    struct ClientProcess(Child, #[allow(dead_code)] tempfile::TempDir);
+    impl Drop for ClientProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn wait_until(
+        connection: &ServerConnection,
+        ready: impl Fn(&PlaybackState) -> bool,
+    ) -> PlaybackState {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let state = connection.playback_state().await.unwrap();
+                if ready(&state) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("Windows process did not reach the expected playback state")
+    }
+
+    let exe = std::env::var_os("DAGAZ_WINDOWS_TEST_EXE")
+        .expect("set the path to the built Windows client");
+    let server = TestServer::spawn().await;
+    let audio = common::audio::import_bytes(
+        &server,
+        "native-handoff.mp3",
+        common::audio::fixture("profiles/high.mp3"),
+    )
+    .await;
+    let mut windows = Vec::new();
+    let mut connections = Vec::new();
+    for name in ["Native source", "Native target"] {
+        let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+        let connection = ServerConnection::pair(server.url.parse().unwrap(), &code, name)
+            .await
+            .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        connection.save(&profile.path().join("Dagaz")).unwrap();
+        let child = Command::new(&exe)
+            .env("LOCALAPPDATA", profile.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        windows.push(ClientProcess(child, profile));
+        connections.push(connection);
+    }
+    let source = &connections[0];
+    let target = &connections[1];
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            for window in &mut windows {
+                assert!(
+                    window.0.try_wait().unwrap().is_none(),
+                    "Windows client exited"
+                );
+            }
+            let devices = source.playback_devices().await.unwrap();
+            if connections.iter().all(|connection| {
+                devices
+                    .iter()
+                    .any(|device| device.id == connection.device_id() && device.online)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    source
+        .playback_command(&PlaybackCommand {
+            operation_id: Uuid::new_v4(),
+            expected_epoch: source.playback_state().await.unwrap().epoch,
+            action: PlaybackAction::PlayHere(QueueUpdate {
+                queue: vec![audio.id, audio.id],
+                play_order: vec![1, 0],
+                queue_index: Some(1),
+                position_ms: 5000,
+                repeat: Repeat::Off,
+                shuffle_seed: Some(42),
+            }),
+        })
+        .await
+        .unwrap();
+    let mut owner = source;
+    for next in [target, source] {
+        let current = wait_until(owner, |state| {
+            state.owner_device_id == Some(owner.device_id())
+                && !state.paused
+                && state.last_report_sequence > 0
+        })
+        .await;
+        next.playback_command(&PlaybackCommand {
+            operation_id: Uuid::new_v4(),
+            expected_epoch: current.epoch,
+            action: PlaybackAction::Transfer {
+                target_device_id: next.device_id(),
+            },
+        })
+        .await
+        .unwrap();
+        let transferred = wait_until(next, |state| {
+            state.owner_device_id == Some(next.device_id())
+                && !state.paused
+                && state.last_report_sequence > 0
+        })
+        .await;
+        assert!(transferred.epoch > current.epoch);
+        assert_eq!(transferred.play_order, vec![1, 0]);
+        assert_eq!(transferred.queue_index, Some(1));
+        assert!(
+            (current.position_ms.saturating_sub(500)..current.position_ms + 4000)
+                .contains(&transferred.position_ms)
+        );
+        owner = next;
+    }
+    drop(windows);
+    server.finish().await;
+}
+
+#[tokio::test]
 async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
     use dagaz_protocol::{ManifestCreate, SelectionKind};
     use dagaz_windows::downloads::{DownloadMode, OfflineStore};
@@ -171,6 +476,23 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
         .unwrap();
     store.sync(&connection).await.unwrap();
     assert!(!part.exists());
+    let preview = connection.playback_state().await.unwrap();
+    let offline_playback = connection
+        .playback_command(&dagaz_protocol::PlaybackCommand {
+            operation_id: Uuid::new_v4(),
+            expected_epoch: preview.epoch,
+            action: dagaz_protocol::PlaybackAction::PlayHere(dagaz_protocol::QueueUpdate {
+                queue: vec![updated.id],
+                play_order: vec![0],
+                queue_index: Some(0),
+                position_ms: 0,
+                repeat: dagaz_protocol::Repeat::Off,
+                shuffle_seed: None,
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(offline_playback.track_id, Some(updated.id));
     drop(store);
     server.finish().await;
     let reopened = OfflineStore::open(profile.path(), &origin).await.unwrap();

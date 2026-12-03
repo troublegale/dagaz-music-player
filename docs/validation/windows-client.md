@@ -84,3 +84,18 @@ a local file after shutting down its loopback server.
 The cold-start fixture exercises the persisted store with the server stopped.
 The full offline window interaction, a physically full disk, and the 1 GiB
 cache under sustained playback remain for release verification.
+
+## W4 playback handoff
+
+The Windows reconnect test checks that reports wait for the first authoritative
+state, a newer owner rejects local playback, and a repeated start operation
+is ignored. The native audio test verifies that preparing a track at a
+nonzero position leaves it paused and that the audio worker returns the
+position after stopping.
+
+The RustFS fixture launches two Dagaz Windows processes with temporary profiles.
+It transfers a playing MP3 in both directions. Each transfer checks progress
+from the new owner, the position and the shuffled occurrence of a duplicate
+track. The test scripts use the HTTP control endpoint to issue transfer commands.
+The physical Windows–Android handoff and manual device-selection UI checks
+remain for client and release validation.

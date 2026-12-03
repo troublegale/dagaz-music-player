@@ -341,8 +341,16 @@ async fn user_pause_survives_reconnect_and_seek() {
     tokio::fs::write(&file, fixture.bytes.as_slice())
         .await
         .unwrap();
-    player.prepare_local(track, file);
+    let position = Duration::from_secs(8);
+    let generation = player.prepare_local_at(track, file, position, true);
+    let prepared = wait(&mut status, AudioState::Paused).await;
+    assert_eq!(prepared.generation, generation);
+    assert!(prepared.position.abs_diff(position) <= Duration::from_millis(100));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(status.borrow().position, prepared.position);
+    player.play();
     wait(&mut status, AudioState::Playing).await;
-    player.stop();
+    let stopped = player.stop_with_position().await.unwrap();
     wait(&mut status, AudioState::Stopped).await;
+    assert!(stopped >= prepared.position);
 }

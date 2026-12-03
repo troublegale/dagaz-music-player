@@ -1,9 +1,10 @@
 use super::*;
-use dagaz_protocol::{Playlist, Quality, Track};
+use dagaz_protocol::{PlaybackAction, Playlist, Quality, QueueUpdate, Repeat, Track};
 use dagaz_windows::audio::{AudioPlayer, AudioState, AudioStatus};
 use gpui_kit::component::input::{InputEvent, InputState};
 use tokio::sync::watch;
 use uuid::Uuid;
+mod coordinated;
 mod management;
 mod offline;
 mod system_media;
@@ -48,6 +49,7 @@ pub(super) struct Browser {
     message: String,
     management: Management,
     offline: OfflineView,
+    coordinated: coordinated::Coordinated,
     playlists: Vec<Playlist>,
     covers: std::collections::BTreeMap<Uuid, Option<Arc<Image>>>,
     cover_pending: std::collections::HashSet<Uuid>,
@@ -55,8 +57,8 @@ pub(super) struct Browser {
     queue: Vec<Track>,
     order: Vec<usize>,
     index: usize,
-    repeat: bool,
-    seed: Option<Uuid>,
+    repeat: Repeat,
+    seed: Option<i64>,
     pub(super) player: AudioPlayer,
     status: watch::Receiver<AudioStatus>,
     was_playing: bool,
@@ -95,6 +97,7 @@ impl Browser {
             message: String::new(),
             management: Management::new(window, cx),
             offline: OfflineView::default(),
+            coordinated: coordinated::Coordinated::default(),
             playlists: vec![],
             covers: Default::default(),
             cover_pending: Default::default(),
@@ -102,7 +105,7 @@ impl Browser {
             queue: vec![],
             order: vec![],
             index: 0,
-            repeat: false,
+            repeat: Repeat::Off,
             seed: None,
             player,
             status,
@@ -125,23 +128,15 @@ impl Browser {
         self.loading = false;
         self.management.reset();
         self.offline = OfflineView::default();
+        self.coordinated = coordinated::Coordinated::default();
         self.playlists.clear();
         self.covers.clear();
         self.cover_pending.clear();
         self.was_playing = false;
     }
     fn reorder(&mut self) {
-        use sha2::{Digest, Sha256};
         let previous = self.order.get(self.index).copied();
-        self.order = (0..self.queue.len()).collect();
-        if let Some(seed) = self.seed {
-            self.order.sort_by_cached_key(|index| {
-                Sha256::new()
-                    .chain_update(seed.as_bytes())
-                    .chain_update(index.to_le_bytes())
-                    .finalize()
-            });
-        }
+        self.order = play_order(self.queue.len(), self.seed);
         self.index = previous
             .and_then(|previous| self.order.iter().position(|&index| index == previous))
             .unwrap_or(0);
@@ -279,16 +274,43 @@ impl Dagaz {
 
     fn start_track(&mut self, track: usize, cx: &mut Context<Self>) {
         self.browser.queue_request += 1;
-        self.browser.queue = self.browser.tracks.clone();
+        self.play_tracks(self.browser.tracks.clone(), track, cx);
+    }
+
+    fn play_tracks(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
+        let queue = QueueUpdate {
+            queue: tracks.iter().map(|track| track.id).collect(),
+            play_order: play_order(tracks.len(), self.browser.seed),
+            queue_index: Some(index),
+            position_ms: 0,
+            repeat: self.browser.repeat,
+            shuffle_seed: self.browser.seed,
+        };
+        self.remember_tracks(&tracks);
+        if self.remote_action(PlaybackAction::PlayHere(queue), cx) {
+            return;
+        }
+        self.browser.queue = tracks;
         self.browser.order.clear();
         self.browser.reorder();
         self.browser.index = self
             .browser
             .order
             .iter()
-            .position(|&index| index == track)
+            .position(|&entry| entry == index)
             .unwrap_or(0);
         self.play_queue(cx);
+    }
+
+    fn queue_update(&self, position_ms: i64) -> QueueUpdate {
+        QueueUpdate {
+            queue: self.browser.queue.iter().map(|track| track.id).collect(),
+            play_order: self.browser.order.clone(),
+            queue_index: self.browser.order.get(self.browser.index).copied(),
+            position_ms,
+            repeat: self.browser.repeat,
+            shuffle_seed: self.browser.seed,
+        }
     }
     fn play_queue(&mut self, cx: &mut Context<Self>) {
         if let Some(track) = self
@@ -311,8 +333,7 @@ impl Dagaz {
                 );
             }
             let next = self.browser.order.get(self.browser.index + 1).or_else(|| {
-                self.browser
-                    .repeat
+                (self.browser.repeat == Repeat::All)
                     .then(|| self.browser.order.first())
                     .flatten()
             });
@@ -351,11 +372,8 @@ impl Dagaz {
                 }
                 match result {
                     Ok((_, tracks)) if !tracks.is_empty() => {
-                        this.browser.queue = tracks;
-                        this.browser.order.clear();
-                        this.browser.reorder();
-                        this.browser.index = 0;
-                        this.play_queue(cx);
+                        let first = play_order(tracks.len(), this.browser.seed)[0];
+                        this.play_tracks(tracks, first, cx);
                     }
                     Ok(_) => this.browser.message = "В плейлисте пока нет треков.".into(),
                     Err(error) => this.browser.message = error.to_string(),
@@ -366,9 +384,12 @@ impl Dagaz {
         .detach();
     }
     fn next_track(&mut self, cx: &mut Context<Self>) {
+        if self.remote_action(PlaybackAction::Next, cx) {
+            return;
+        }
         if self.browser.index + 1 < self.browser.order.len() {
             self.browser.index += 1;
-        } else if self.browser.repeat {
+        } else if self.browser.repeat == Repeat::All {
             self.browser.index = 0;
         } else {
             return;
@@ -376,6 +397,9 @@ impl Dagaz {
         self.play_queue(cx);
     }
     fn play_requested(&mut self, cx: &mut Context<Self>) {
+        if self.remote_action(PlaybackAction::Resume, cx) {
+            return;
+        }
         let state = self.browser.status.borrow().state;
         if matches!(state, AudioState::Stopped | AudioState::Failed) {
             self.play_queue(cx);
@@ -385,6 +409,12 @@ impl Dagaz {
         cx.notify();
     }
     fn is_play_requested(&self) -> bool {
+        if let Some(state) = self.transport_state() {
+            return !state.paused;
+        }
+        self.local_play_requested()
+    }
+    fn local_play_requested(&self) -> bool {
         !self.browser.player.pause_requested()
             && matches!(
                 self.browser.status.borrow().state,
@@ -393,14 +423,77 @@ impl Dagaz {
     }
     fn toggle_player(&mut self, cx: &mut Context<Self>) {
         if self.is_play_requested() {
-            self.browser.player.pause();
-            cx.notify();
+            self.pause_requested(cx);
         } else {
             self.play_requested(cx);
         }
     }
+    fn pause_requested(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_action(PlaybackAction::Pause, cx) {
+            self.browser.player.pause();
+            cx.notify();
+        }
+    }
+    fn stop_requested(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_action(PlaybackAction::Pause, cx) {
+            self.browser.player.stop();
+            cx.notify();
+        }
+    }
+    fn previous_requested(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_action(PlaybackAction::Previous, cx) {
+            self.browser.index = self.browser.index.saturating_sub(1);
+            self.play_queue(cx);
+        }
+    }
+    fn transport_position(&self) -> Duration {
+        self.transport_state().map_or_else(
+            || self.browser.status.borrow().position,
+            |state| Duration::from_millis(state.position_ms as u64),
+        )
+    }
+    fn seek_requested(&mut self, position: Duration, cx: &mut Context<Self>) {
+        if !self.remote_action(
+            PlaybackAction::Seek {
+                position_ms: coordinated::milliseconds(position),
+            },
+            cx,
+        ) {
+            self.browser.player.seek(position);
+        }
+    }
+    fn change_modes(&mut self, repeat: Repeat, seed: Option<i64>, cx: &mut Context<Self>) {
+        let len = self
+            .transport_state()
+            .map_or(self.browser.queue.len(), |state| state.queue.len());
+        let order = if let Some(state) = self
+            .transport_state()
+            .filter(|state| state.shuffle_seed == seed)
+        {
+            state.play_order.clone()
+        } else {
+            play_order(len, seed)
+        };
+        if !self.remote_action(
+            PlaybackAction::SetModes {
+                repeat,
+                shuffle_seed: seed,
+                play_order: order,
+            },
+            cx,
+        ) {
+            let shuffle_changed = self.browser.seed != seed;
+            self.browser.repeat = repeat;
+            self.browser.seed = seed;
+            if shuffle_changed {
+                self.browser.reorder();
+            }
+            cx.notify();
+        }
+    }
     pub(super) fn poll_player(&mut self, cx: &mut Context<Self>) {
         self.poll_upload(cx);
+        self.poll_coordinated(cx);
         while let Some(event) = self
             .browser
             .system_media
@@ -409,18 +502,12 @@ impl Dagaz {
         {
             match event {
                 MediaControlEvent::Play => self.play_requested(cx),
-                MediaControlEvent::Pause => {
-                    self.browser.player.pause();
-                    cx.notify();
-                }
-                MediaControlEvent::Stop => self.browser.player.stop(),
+                MediaControlEvent::Pause => self.pause_requested(cx),
+                MediaControlEvent::Stop => self.stop_requested(cx),
                 MediaControlEvent::Toggle => self.toggle_player(cx),
                 MediaControlEvent::Next => self.next_track(cx),
-                MediaControlEvent::Previous => {
-                    self.browser.index = self.browser.index.saturating_sub(1);
-                    self.play_queue(cx);
-                }
-                MediaControlEvent::SetPosition(position) => self.browser.player.seek(position.0),
+                MediaControlEvent::Previous => self.previous_requested(cx),
+                MediaControlEvent::SetPosition(position) => self.seek_requested(position.0, cx),
                 _ => {}
             }
         }
@@ -428,14 +515,9 @@ impl Dagaz {
             return;
         }
         let status = self.browser.status.borrow_and_update().clone();
+        let track = status.track_id.and_then(|id| self.known_track(id));
         if let Some(media) = &mut self.browser.system_media {
-            media.publish(
-                &status,
-                self.browser
-                    .queue
-                    .iter()
-                    .find(|track| Some(track.id) == status.track_id),
-            );
+            media.publish(&status, track.as_ref());
         }
         let ended = self.browser.was_playing
             && status.state == AudioState::Stopped
@@ -445,7 +527,11 @@ impl Dagaz {
         }
         if ended {
             self.browser.was_playing = false;
-            self.next_track(cx);
+            if self.browser.repeat == Repeat::One {
+                self.seek_requested(Duration::ZERO, cx);
+            } else {
+                self.next_track(cx);
+            }
         }
         cx.notify();
     }
@@ -571,6 +657,7 @@ impl Dagaz {
             .children((!offline).then(|| self.management_actions(cx)))
             .children((!offline).then_some(quality))
             .child(self.offline_panel(cx))
+            .child(self.render_devices(cx))
             .child(if self.browser.loading {
                 "Загрузка библиотеки…".into()
             } else {
@@ -732,15 +819,37 @@ impl Dagaz {
         None
     }
 
-    fn transport(&self, status: &AudioStatus, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self
-            .browser
-            .queue
-            .iter()
-            .find(|track| Some(track.id) == status.track_id)
+    #[inline(never)]
+    fn transport(&self, status: &AudioStatus, cx: &mut Context<Self>) -> AnyElement {
+        let remote = self.transport_state().filter(|state| {
+            state.owner_device_id.is_some()
+                && self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|connection| state.owner_device_id != Some(connection.device_id()))
+        });
+        let track = remote
+            .and_then(|state| state.track_id)
+            .or(status.track_id)
+            .and_then(|id| self.known_track(id));
+        let title = track
+            .as_ref()
             .map(|track| track.title.as_ref().unwrap_or(&track.filename).as_str())
-            .unwrap_or("Выбери трек");
-        let state = match status.state {
+            .unwrap_or(if remote.is_some() {
+                "Другое устройство"
+            } else {
+                "Выбери трек"
+            });
+        let state = match remote
+            .map(|state| {
+                if state.paused {
+                    AudioState::Paused
+                } else {
+                    AudioState::Playing
+                }
+            })
+            .unwrap_or(status.state)
+        {
             AudioState::Loading => "Подготовка аудио",
             AudioState::Waiting => "Ожидаем сеть",
             AudioState::Playing => "Воспроизведение",
@@ -748,12 +857,14 @@ impl Dagaz {
             AudioState::Stopped => "Остановлено",
             AudioState::Failed => "Ошибка воспроизведения",
         };
-        let seconds = status.position.as_secs();
+        let seconds = remote.map_or(status.position.as_secs(), |state| {
+            state.position_ms as u64 / 1000
+        });
         let playing = self.is_play_requested();
-        let repeat = if self.browser.repeat {
-            "Повтор включён"
-        } else {
-            "Повтор"
+        let repeat = match self.browser.repeat {
+            Repeat::All => "Повтор очереди",
+            Repeat::One => "Повтор трека",
+            Repeat::Off => "Повтор",
         };
         let shuffle = if self.browser.seed.is_some() {
             "Случайный порядок"
@@ -787,29 +898,27 @@ impl Dagaz {
                     .child(
                         Button::new("stop")
                             .label("Стоп")
-                            .on_click(cx.listener(|this, _, _, _| this.browser.player.stop())),
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_requested(cx))),
                     )
                     .child(Button::new("rewind").label("−10 с").on_click(cx.listener(
-                        |this, _, _, _| {
-                            let position = this.browser.status.borrow().position;
-                            this.browser
-                                .player
-                                .seek(position.saturating_sub(Duration::from_secs(10)));
+                        |this, _, _, cx| {
+                            let position = this.transport_position();
+                            this.seek_requested(
+                                position.saturating_sub(Duration::from_secs(10)),
+                                cx,
+                            );
                         },
                     )))
                     .child(Button::new("forward").label("+10 с").on_click(cx.listener(
-                        |this, _, _, _| {
-                            let position = this.browser.status.borrow().position;
-                            this.browser.player.seek(position + Duration::from_secs(10));
+                        |this, _, _, cx| {
+                            let position = this.transport_position();
+                            this.seek_requested(position + Duration::from_secs(10), cx);
                         },
                     )))
                     .child(
                         Button::new("prev")
                             .label("Предыдущий")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.browser.index = this.browser.index.saturating_sub(1);
-                                this.play_queue(cx);
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.previous_requested(cx))),
                     )
                     .child(
                         Button::new("next")
@@ -818,21 +927,40 @@ impl Dagaz {
                     )
                     .child(Button::new("repeat").label(repeat).on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.browser.repeat = !this.browser.repeat;
-                            cx.notify();
+                            let repeat = match this.browser.repeat {
+                                Repeat::Off => Repeat::All,
+                                Repeat::All => Repeat::One,
+                                Repeat::One => Repeat::Off,
+                            };
+                            this.change_modes(repeat, this.browser.seed, cx);
                         },
                     )))
                     .child(Button::new("shuffle").label(shuffle).on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.browser.seed = if this.browser.seed.is_none() {
-                                Some(Uuid::new_v4())
+                            let seed = if this.browser.seed.is_none() {
+                                Some(Uuid::new_v4().as_u128() as i64)
                             } else {
                                 None
                             };
-                            this.browser.reorder();
-                            cx.notify();
+                            this.change_modes(this.browser.repeat, seed, cx);
                         },
                     ))),
             )
+            .into_any_element()
     }
+}
+
+fn play_order(length: usize, seed: Option<i64>) -> Vec<usize> {
+    use sha2::{Digest, Sha256};
+    let mut order: Vec<_> = (0..length).collect();
+    if let Some(seed) = seed {
+        let bytes = seed.to_le_bytes();
+        order.sort_by_cached_key(|index| {
+            Sha256::new()
+                .chain_update(bytes)
+                .chain_update(index.to_le_bytes())
+                .finalize()
+        });
+    }
+    order
 }

@@ -84,8 +84,16 @@ pub(crate) fn check_status(
     })
 }
 pub(crate) async fn response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    expected: reqwest::StatusCode,
+) -> Result<T, ClientError> {
+    bounded_response(response, expected, 4 * 1024 * 1024).await
+}
+
+pub(crate) async fn bounded_response<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
     expected: reqwest::StatusCode,
+    max_bytes: usize,
 ) -> Result<T, ClientError> {
     check_status(response.status(), expected)?;
     let mut bytes = Vec::new();
@@ -94,7 +102,7 @@ pub(crate) async fn response<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|_| ClientError::ServerUnavailable)?
     {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+        if bytes.len() + chunk.len() > max_bytes {
             return Err(ClientError::InvalidResponse);
         }
         bytes.extend_from_slice(&chunk);

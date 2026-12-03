@@ -109,6 +109,7 @@ impl Dagaz {
                             if open_library {
                                 this.settings = false;
                                 this.open_offline(cx);
+                                this.connect_playback();
                                 this.load_library(false, cx);
                             }
                             cx.notify();

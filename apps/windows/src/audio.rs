@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -30,6 +30,7 @@ pub enum AudioState {
 
 #[derive(Clone, Debug)]
 pub struct AudioStatus {
+    pub generation: u64,
     pub track_id: Option<Uuid>,
     pub position: Duration,
     pub state: AudioState,
@@ -68,12 +69,13 @@ enum Command {
     Prepare(
         Box<TrackRequest>,
         Duration,
+        u64,
         CancellationToken,
         Option<Warmup>,
     ),
     Play,
     Pause,
-    Stop,
+    Stop(Option<tokio::sync::oneshot::Sender<Duration>>),
 }
 
 pub struct AudioPlayer {
@@ -82,12 +84,14 @@ pub struct AudioPlayer {
     paused: Arc<AtomicBool>,
     warmup: Mutex<Option<Warmup>>,
     runtime: Handle,
+    generation: AtomicU64,
 }
 
 impl AudioPlayer {
     pub fn new(runtime: Handle) -> (Self, watch::Receiver<AudioStatus>) {
         let (send, commands) = mpsc::channel();
         let (status, receive) = watch::channel(AudioStatus {
+            generation: 0,
             track_id: None,
             position: Duration::ZERO,
             state: AudioState::Stopped,
@@ -104,6 +108,7 @@ impl AudioPlayer {
                 paused,
                 warmup: Mutex::new(None),
                 runtime,
+                generation: AtomicU64::new(0),
             },
             receive,
         )
@@ -113,7 +118,17 @@ impl AudioPlayer {
         self.prepare_cached(connection, track, quality, None);
     }
     pub fn prepare_local(&self, track: Track, path: PathBuf) {
-        self.paused.store(false, Ordering::Relaxed);
+        self.prepare_local_at(track, path, Duration::ZERO, false);
+    }
+
+    pub fn prepare_local_at(
+        &self,
+        track: Track,
+        path: PathBuf,
+        position: Duration,
+        paused: bool,
+    ) -> u64 {
+        self.paused.store(paused, Ordering::Relaxed);
         self.warmup.lock().expect("prefetch lock").take();
         self.start(
             TrackRequest {
@@ -121,9 +136,9 @@ impl AudioPlayer {
                 track,
                 quality: Quality::Original,
             },
-            Duration::ZERO,
+            position,
             None,
-        );
+        )
     }
     pub fn prepare_cached(
         &self,
@@ -132,7 +147,17 @@ impl AudioPlayer {
         quality: Quality,
         cache: Option<crate::downloads::OfflineStore>,
     ) {
-        self.paused.store(false, Ordering::Relaxed);
+        self.prepare_cached_at(connection, track, quality, cache, (Duration::ZERO, false));
+    }
+    pub fn prepare_cached_at(
+        &self,
+        connection: Arc<ServerConnection>,
+        track: Track,
+        quality: Quality,
+        cache: Option<crate::downloads::OfflineStore>,
+        (position, paused): (Duration, bool),
+    ) -> u64 {
+        self.paused.store(paused, Ordering::Relaxed);
         let warmup = self
             .warmup
             .lock()
@@ -145,20 +170,25 @@ impl AudioPlayer {
                 track,
                 quality,
             },
-            Duration::ZERO,
+            position,
             warmup,
-        );
+        )
     }
-    fn start(&self, request: TrackRequest, position: Duration, warmup: Option<Warmup>) {
+    fn start(&self, request: TrackRequest, position: Duration, warmup: Option<Warmup>) -> u64 {
+        let duration = Duration::from_millis(request.track.duration_ms.max(0) as u64);
+        let position = position.min(duration.saturating_sub(Duration::from_millis(1)));
         let mut active = self.active.lock().expect("audio control lock");
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         active.0.cancel();
         *active = (CancellationToken::new(), Some(request.clone()));
         let _ = self.send.send(Command::Prepare(
             Box::new(request),
             position,
+            generation,
             active.0.clone(),
             warmup,
         ));
+        generation
     }
     pub fn prefetch(&self, connection: Arc<ServerConnection>, track: &Track, quality: Quality) {
         let (id, revision) = (track.id, track.revision);
@@ -186,22 +216,28 @@ impl AudioPlayer {
     pub fn pause_requested(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
+    pub fn is_current(&self, status: &AudioStatus) -> bool {
+        status.generation == self.generation.load(Ordering::Relaxed)
+    }
     pub fn stop(&self) {
+        self.request_stop(None);
+    }
+    pub fn stop_with_position(&self) -> tokio::sync::oneshot::Receiver<Duration> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.request_stop(Some(send));
+        receive
+    }
+    fn request_stop(&self, position: Option<tokio::sync::oneshot::Sender<Duration>>) {
         let mut active = self.active.lock().expect("audio control lock");
         active.0.cancel();
         active.1 = None;
         self.warmup.lock().expect("prefetch lock").take();
-        let _ = self.send.send(Command::Stop);
+        let _ = self.send.send(Command::Stop(position));
     }
     pub fn seek(&self, position: Duration) {
         let request = self.active.lock().expect("audio control lock").1.clone();
         if let Some(request) = request {
-            let duration = Duration::from_millis(request.track.duration_ms.max(0) as u64);
-            self.start(
-                request,
-                position.min(duration.saturating_sub(Duration::from_millis(1))),
-                None,
-            );
+            self.start(request, position, None);
         }
     }
 }
@@ -223,7 +259,7 @@ fn run(
     let mut active = None;
     loop {
         match commands.recv_timeout(Duration::from_millis(100)) {
-            Ok(Command::Prepare(request, offset, cancel, mut warmup)) => {
+            Ok(Command::Prepare(request, offset, generation, cancel, mut warmup)) => {
                 let TrackRequest {
                     source,
                     track,
@@ -236,6 +272,7 @@ fn run(
                     drop(previous);
                 }
                 status.send_replace(AudioStatus {
+                    generation,
                     track_id: Some(track.id),
                     position: offset,
                     state: AudioState::Loading,
@@ -339,15 +376,23 @@ fn run(
                     player.play();
                 }
             }
-            Ok(Command::Stop) => {
+            Ok(Command::Stop(reply)) => {
+                let position = match (&player, &active) {
+                    (Some(player), Some((_, _, _, offset))) => *offset + player.get_pos(),
+                    _ => status.borrow().position,
+                };
                 player = None;
                 active = None;
                 status.send_replace(AudioStatus {
+                    generation: 0,
                     track_id: None,
                     position: Duration::ZERO,
                     state: AudioState::Stopped,
                     error: None,
                 });
+                if let Some(reply) = reply {
+                    let _ = reply.send(position);
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}

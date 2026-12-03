@@ -4,6 +4,7 @@ mod connection;
 pub mod downloads;
 pub mod editor;
 mod library;
+pub mod playback;
 mod sync;
 pub use library::UploadDraft;
 pub mod range_source;
