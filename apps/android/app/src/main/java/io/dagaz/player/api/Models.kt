@@ -137,3 +137,10 @@ object MetadataPatchSerializer : KSerializer<MetadataPatch> {
 @Serializable data class PlaybackAck(val operationId: UUID, val epoch: Long, val phase: AckPhase, val positionMs: Long? = null, val error: ApiError? = null) {
     init { require(epoch > 0) }
 }
+@Serializable internal data class PlaybackEvent(
+    val type: String,
+    val state: PlaybackState? = null,
+    val operationId: UUID? = null,
+    val epoch: Long? = null,
+    val code: String? = null,
+)

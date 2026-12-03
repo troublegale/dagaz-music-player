@@ -1,4 +1,4 @@
-param([ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor')][string]$Phase='Pairing')
+param([ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff')][string]$Phase='Pairing')
 $ErrorActionPreference='Stop'
 $repoRoot=(Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $adb=(Resolve-Path -LiteralPath "$repoRoot/.tools/android/platform-tools/adb.exe").Path
@@ -32,6 +32,7 @@ if($Phase -eq 'Playback') {
     return
 }
 if($Phase -eq 'Offline'){Invoke-Tests 'io.dagaz.player.OfflineTest' 5;return}
+if($Phase -eq 'Handoff'){Invoke-Tests 'io.dagaz.player.DeviceHandoffTest' 1;return}
 if($Phase -in @('ScreenLock','Headset')) {
     $manual=if($Phase -eq 'ScreenLock'){'lock'}else{'headset'}
     Invoke-Tests 'io.dagaz.player.PlaybackServiceTest#libraryAndBackgroundPlayback' 1 @{manual=$manual}

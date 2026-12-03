@@ -16,7 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 
-internal data class PendingMedia(val id:java.util.UUID,val revision:Long,val quality:Quality)
+internal data class PendingMedia(val id:java.util.UUID,val revision:Long?,val quality:Quality)
 
 @UnstableApi
 internal object StreamCache {
@@ -86,9 +86,15 @@ internal class MediaTransport(private val context:Context,private val descriptor
                 val local=DownloadRepository.get(context,session).ready(id.toString())
                 val media=local?:descriptors[spec.uri.toString()]?:run {
                     val item=pending[spec.uri.toString()]?:throw MediaValidationException()
-                    val expected=ServerAddress.parse(session.baseUrl).newBuilder().addPathSegments("api/v1/tracks/${item.id}/media").addQueryParameter("revision",item.revision.toString()).addQueryParameter("quality",item.quality.name).build()
+                    val expected=ServerAddress.parse(session.baseUrl).newBuilder().addPathSegments("api/v1/tracks/${item.id}/media").apply {
+                        item.revision?.let { addQueryParameter("revision", it.toString()) }
+                    }.addQueryParameter("quality",item.quality.name).build()
                     if(expected.toString()!=spec.uri.toString())throw MediaValidationException()
-                    try{runBlocking{DagazApi(session.baseUrl).media(session,item.id,item.revision,item.quality)}}catch(error:ClientException){if(error.failure==Failure.Unavailable||error.failure==Failure.RateLimited||error.failure==Failure.Pending)throw java.io.IOException(error.failure.label);throw MediaValidationException()}
+                    try{runBlocking{
+                        val api = DagazApi(session.baseUrl)
+                        val revision = item.revision ?: api.track(session, item.id).revision
+                        api.media(session,item.id,revision,item.quality)
+                    }}catch(error:ClientException){if(error.failure==Failure.Unavailable||error.failure==Failure.RateLimited||error.failure==Failure.Pending)throw java.io.IOException(error.failure.label);throw MediaValidationException()}
                 }
                 validateOrigin(session,media)
                 descriptors[spec.uri.toString()]=media;descriptors[media.url]=media

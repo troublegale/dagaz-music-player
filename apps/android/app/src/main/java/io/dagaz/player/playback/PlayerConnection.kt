@@ -2,6 +2,7 @@ package io.dagaz.player.playback
 
 import android.content.ComponentName
 import android.content.Context
+import android.os.Bundle
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.*
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import java.util.UUID
 
 data class QueueEntry(val id:String,val title:String,val artist:String)
 data class AudioUiState(val connected:Boolean=false,val playing:Boolean=false,val playRequested:Boolean=false,val waiting:Boolean=false,val title:String="",val artist:String="",val positionMs:Long=0,val durationMs:Long=0,val queue:List<QueueEntry> = emptyList(),val playOrder:List<Int> = emptyList(),val queueIndex:Int=0,val repeat:Int=Player.REPEAT_MODE_OFF,val shuffle:Boolean=false,val error:String?=null)
@@ -19,6 +21,7 @@ data class AudioUiState(val connected:Boolean=false,val playing:Boolean=false,va
 class PlayerConnection(private val context:Context) {
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
     private val mutable=MutableStateFlow(AudioUiState());val state=mutable.asStateFlow()
+    internal val devices = DevicePlaybackController.ui
     private var controller:MediaController?=null
     private val future=MediaController.Builder(context,SessionToken(context,ComponentName(context,PlaybackService::class.java))).buildAsync()
     init {
@@ -42,11 +45,28 @@ class PlayerConnection(private val context:Context) {
         future.addListener({if(continuation.isActive)try{continuation.resume(future.get())}catch(error:Exception){continuation.resumeWithException(error)}},context.mainExecutor)
     }
     suspend fun prepare(media:MediaDescriptor,positionMs:Long)=withContext(Dispatchers.Main.immediate){val player=ready();player.pause();player.setMediaItem(playbackItem(media),positionMs);player.prepare()}
-    suspend fun setQueue(items:List<MediaItem>,index:Int)=withContext(Dispatchers.Main.immediate){val player=ready();player.setMediaItems(items,index,0);player.prepare();player.play()}
+    suspend fun setQueue(items: List<MediaItem>, index: Int) = withContext(Dispatchers.Main.immediate) {
+        ready().sendCustomCommand(SessionCommand(OFFER_QUEUE, Bundle.EMPTY), Bundle().apply {
+            putParcelableArrayList("items", ArrayList(items.map(MediaItem::toBundle)))
+            putInt("index", index)
+        })
+        Unit
+    }
+    internal fun transfer(device: UUID) {
+        controller?.sendCustomCommand(SessionCommand(TRANSFER, Bundle.EMPTY), Bundle().apply { putString("device", device.toString()) })
+    }
+    internal fun confirmTakeover(confirmed: Boolean) {
+        controller?.sendCustomCommand(SessionCommand(CONFIRM_TAKEOVER, Bundle.EMPTY), Bundle().apply { putBoolean("confirmed", confirmed) })
+    }
+    internal fun detach() {
+        val active = controller ?: return release()
+        active.sendCustomCommand(SessionCommand(DETACH_PLAYBACK, Bundle.EMPTY), Bundle.EMPTY)
+            .addListener(::release, context.mainExecutor)
+    }
     fun toggle(){controller?.let{if(it.playWhenReady)it.pause()else{if(it.playerError!=null)it.prepare();it.play()}}}
     fun pause(){controller?.pause()}
     fun play(){controller?.let{if(it.playerError!=null)it.prepare();it.play()}}
-    fun stop(){controller?.let{it.stop();it.clearMediaItems()}}
+    fun stop(){controller?.stop()}
     fun seek(positionMs:Long){controller?.seekTo(positionMs.coerceAtLeast(0))}
     fun select(index:Int){controller?.seekToDefaultPosition(index)}
     fun next(){controller?.seekToNextMediaItem()}

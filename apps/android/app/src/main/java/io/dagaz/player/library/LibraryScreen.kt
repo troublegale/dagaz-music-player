@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,9 +30,11 @@ fun qualityText(quality:Quality)=when(quality){Quality.original->"Оригина
 fun LibraryScreen(model:LibraryViewModel,settings:()->Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     val audio by model.player.state.collectAsStateWithLifecycle()
+    val devices by model.player.devices.collectAsStateWithLifecycle()
     val downloads by model.downloads.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf("Библиотека") }
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var showDevices by rememberSaveable { mutableStateOf(false) }
     var qualityMenu by remember { mutableStateOf(false) }
     var upload by rememberSaveable { mutableStateOf(false) }
     var editTracks by remember { mutableStateOf(emptyList<Track>()) }
@@ -38,6 +42,46 @@ fun LibraryScreen(model:LibraryViewModel,settings:()->Unit) {
     var editPlaylist by remember { mutableStateOf<Playlist?>(null) }
     var playlistEditor by remember { mutableStateOf(false) }
     val activeEditor = model.editor
+    if (devices.confirmTakeover) AlertDialog(
+        onDismissRequest = { model.player.confirmTakeover(false) },
+        title = { Text("Играть на телефоне?") },
+        text = { Text("Другое устройство может продолжать играть без связи.") },
+        confirmButton = { TextButton(onClick = { model.player.confirmTakeover(true) }) { Text("Играть здесь") } },
+        dismissButton = { TextButton(onClick = { model.player.confirmTakeover(false) }) { Text("Отмена") } },
+    )
+    if (showDevices) AlertDialog(
+        onDismissRequest = { showDevices = false },
+        title = { Text("Устройства") },
+        text = {
+            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                if (!devices.connected) Text("Нет связи с сервером")
+                devices.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (devices.connected && devices.owner != null && devices.owner != devices.self) {
+                    Row {
+                        TextButton(onClick = model.player::pause) { Text("Пауза") }
+                        TextButton(onClick = model.player::play) { Text("Играть") }
+                    }
+                }
+                devices.devices.forEach { device ->
+                    val active = device.id == devices.owner
+                    val connected = devices.connected && device.online
+                    ListItem(
+                        headlineContent = { Text(device.deviceName + if (device.id == devices.self) " (этот телефон)" else "") },
+                        supportingContent = { Text(when {
+                            active -> "Активное устройство"
+                            connected -> "На связи"
+                            else -> "Не на связи"
+                        }) },
+                        trailingContent = {
+                            TextButton(enabled = connected && !active && devices.canTransfer,
+                                onClick = { model.player.transfer(device.id) }) { Text("Перенести сюда") }
+                        },
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showDevices = false }) { Text("Закрыть") } },
+    )
     if (activeEditor != null && (upload || editTracks.isNotEmpty() || playlistEditor)) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
             val back = { upload = false; editTracks = emptyList(); playlistEditor = false; model.refresh() }
@@ -54,7 +98,7 @@ fun LibraryScreen(model:LibraryViewModel,settings:()->Unit) {
     LaunchedEffect(list){snapshotFlow{Triple(list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?:-1,latest.tracks.size+latest.albums.size+latest.artists.size+latest.playlists.size,latest.nextCursor)}.collect{(last,count,cursor)->if(count>0&&cursor!=null&&last>=count-8)model.more()}}
     if(expanded){NowPlayingScreen(audio,model.player,model::stop){expanded=false};return}
     Scaffold(
-        topBar={Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal=20.dp,vertical=12.dp),horizontalArrangement=Arrangement.SpaceBetween){Text("◇ dagaz",style=MaterialTheme.typography.headlineSmall,color=MaterialTheme.colorScheme.primary);TextButton(onClick=settings){Text("Сервер")}}},
+        topBar={Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal=20.dp,vertical=12.dp),horizontalArrangement=Arrangement.SpaceBetween){Text("◇ dagaz",style=MaterialTheme.typography.headlineSmall,color=MaterialTheme.colorScheme.primary);Row {TextButton(onClick={showDevices=true}){Text("Устройства")};TextButton(onClick=settings){Text("Сервер")}}}},
         bottomBar={Column {
             if(audio.queue.isNotEmpty()) Surface(Modifier.fillMaxWidth().padding(horizontal=8.dp).clickable{expanded=true},color=MaterialTheme.colorScheme.surfaceContainerHigh,shape=MaterialTheme.shapes.medium) {
                 Row(Modifier.padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {

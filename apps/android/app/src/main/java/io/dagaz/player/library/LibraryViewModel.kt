@@ -27,6 +27,7 @@ class LibraryViewModel(app:Application):AndroidViewModel(app) {
         private set
     private var albumId:UUID?=null;private var artistId:UUID?=null;private var playlistId:UUID?=null
     private var loading:kotlinx.coroutines.Job?=null;private var preparing:kotlinx.coroutines.Job?=null;private var syncing:kotlinx.coroutines.Job?=null
+    private val catalogEvents = viewModelScope.launch { DevicePlaybackController.catalogChanges.collect { sync() } }
     init {
         viewModelScope.launch {
             try {
@@ -120,6 +121,6 @@ class LibraryViewModel(app:Application):AndroidViewModel(app) {
         }
     }
     fun stop(){preparing?.cancel();player.stop()}
-    fun deactivate(){loading?.cancel();syncing?.cancel();stop();player.release()}
+    fun deactivate(){catalogEvents.cancel();loading?.cancel();syncing?.cancel();preparing?.cancel();player.detach()}
     override fun onCleared(){player.release();super.onCleared()}
 }

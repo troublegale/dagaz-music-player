@@ -22,9 +22,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.util.UnstableApi
 import io.dagaz.player.library.*
+import io.dagaz.player.playback.DevicePlaybackController
 
 @UnstableApi
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        DevicePlaybackController.visible.value = true
+    }
+    override fun onStop() {
+        DevicePlaybackController.visible.value = false
+        super.onStop()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(

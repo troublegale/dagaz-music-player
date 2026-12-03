@@ -2,6 +2,8 @@ package io.dagaz.player.api
 
 import io.dagaz.player.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonObject
@@ -10,6 +12,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -44,6 +49,7 @@ class DagazApi(address: String) {
     val baseUrl: String = origin.toString()
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .callTimeout(10, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).build()
+    private val sockets by lazy { http.newBuilder().pingInterval(15, TimeUnit.SECONDS).build() }
 
     suspend fun pair(code: String, deviceName: String): PairResponse {
         if (code.isEmpty() || code.toByteArray().size > 128 || code.any(Char::isISOControl) || deviceName.isBlank() || deviceName.toByteArray().size > 128 || deviceName.any(Char::isISOControl)) throw ClientException(Failure.InvalidInput)
@@ -61,6 +67,55 @@ class DagazApi(address: String) {
     private fun authenticated(session: Session, url: HttpUrl): Request.Builder {
         if (ServerAddress.parse(session.baseUrl) != origin) throw ClientException(Failure.InvalidAddress)
         return Request.Builder().url(url).header("Authorization", "Bearer ${session.token}")
+    }
+
+    internal fun playbackEvents(session: Session) = callbackFlow {
+        val websocket = sockets.newWebSocket(authenticated(session, listUrl("events", null)).build(),
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (text.length > 20 * 1024 * 1024 || trySend(text).isFailure) {
+                        close(ClientException(Failure.InvalidResponse))
+                        webSocket.cancel()
+                    }
+                }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    close()
+                }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    close(ClientException(if (response?.code in listOf(401, 403)) Failure.PairingRequired else Failure.Unavailable))
+                }
+            })
+        awaitClose { websocket.cancel() }
+    }
+
+    internal suspend fun playbackState(session: Session): PlaybackState =
+        execute(authenticated(session, listUrl("playback", null)).build(), 200, PlaybackState.serializer(), 20 * 1024 * 1024)
+
+    internal suspend fun playbackCommand(session: Session, command: PlaybackCommand) =
+        postPlayback(session, "commands", PlaybackCommand.serializer(), command)
+    internal suspend fun playbackAck(session: Session, ack: PlaybackAck) =
+        postPlayback(session, "acks", PlaybackAck.serializer(), ack)
+    internal suspend fun playbackReport(session: Session, report: PlaybackReport) =
+        postPlayback(session, "reports", PlaybackReport.serializer(), report)
+
+    private suspend fun <T> postPlayback(session: Session, endpoint: String, serializer: KSerializer<T>, value: T): PlaybackState {
+        val body = Wire.json.encodeToString(serializer, value).toRequestBody("application/json".toMediaType())
+        val request = authenticated(session, listUrl("playback/$endpoint", null)).post(body).build()
+        return execute(request, 200, PlaybackState.serializer(), 20 * 1024 * 1024)
+    }
+
+    internal suspend fun devices(session: Session): List<Device> {
+        val devices = mutableListOf<Device>()
+        val seen = mutableSetOf<String>()
+        var cursor: String? = null
+        do {
+            val page = execute(authenticated(session, listUrl("devices", cursor)).build(), 200, Page.serializer(Device.serializer()))
+            devices += page.items
+            cursor = page.nextCursor
+            if (cursor != null && !seen.add(cursor)) throw ClientException(Failure.InvalidResponse)
+        } while (cursor != null)
+        return devices
     }
     suspend fun tracks(session: Session, query: String = "", cursor: String? = null, albumId: java.util.UUID? = null, artistId: java.util.UUID? = null): Page<Track> {
         val path=if(albumId==null)"api/v1/tracks" else "api/v1/albums/$albumId/tracks"
