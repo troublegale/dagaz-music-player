@@ -219,8 +219,17 @@ async fn check(connection: Arc<ServerConnection>) -> Outcome {
 impl Render for Dagaz {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.connection.is_some() && !self.settings {
-            return self.render_library(cx).into_any_element();
+            self.render_library(cx)
+        } else {
+            self.render_connection(cx)
         }
+    }
+}
+
+impl Dagaz {
+    // Keep the connection screen's GPUI builder temporaries off the library's debug stack.
+    #[inline(never)]
+    fn render_connection(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = rgb(0x91a0b4);
         let accent = rgb(0x9ce6c6);
         let mut content = div()

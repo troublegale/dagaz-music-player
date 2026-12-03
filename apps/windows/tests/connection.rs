@@ -197,3 +197,111 @@ async fn rejects_unsafe_origins_and_does_not_follow_redirects() {
     source.abort();
     sink.abort();
 }
+
+#[cfg(feature = "ui")]
+#[tokio::test]
+#[ignore = "opens a native Windows window on the interactive desktop"]
+async fn connected_window_stays_responsive_after_loading_tracks() {
+    use std::{
+        process::{Command, Stdio},
+        time::Duration,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
+            SendMessageTimeoutW, WM_CLOSE, WM_NULL,
+        },
+    };
+
+    unsafe extern "system" fn find_window(hwnd: HWND, data: LPARAM) -> i32 {
+        let (pid, window) = unsafe { &mut *(data as *mut (u32, HWND)) };
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner == *pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            *window = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let loaded = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new()
+        .route("/api/v1/pair", post(pair))
+        .route(
+            "/api/v1/tracks",
+            get({
+                let loaded = loaded.clone();
+                move || async move {
+                    let track: dagaz_protocol::Track = serde_json::from_str(include_str!(
+                        "../../../fixtures/contract/track-null-tags.json"
+                    ))
+                    .unwrap();
+                    loaded.notify_one();
+                    Json(Page {
+                        items: vec![track],
+                        next_cursor: None,
+                    })
+                }
+            }),
+        )
+        .with_state(Mock {
+            used: Arc::new(AtomicBool::new(false)),
+            revoked: Arc::new(AtomicBool::new(false)),
+            id: Uuid::new_v4(),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let connection = ServerConnection::pair(origin.parse().unwrap(), "one-time-code", "GUI test")
+        .await
+        .unwrap();
+    connection.save(&profile.path().join("Dagaz")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dagaz-windows"))
+        .env("LOCALAPPDATA", profile.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let loaded = tokio::time::timeout(Duration::from_secs(8), loaded.notified())
+        .await
+        .is_ok();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut lookup: (u32, HWND) = (child.id(), std::ptr::null_mut());
+    let responsive = unsafe {
+        EnumWindows(
+            Some(find_window),
+            (&mut lookup as *mut (u32, HWND)) as LPARAM,
+        );
+        !lookup.1.is_null()
+            && SendMessageTimeoutW(
+                lookup.1,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                1000,
+                std::ptr::null_mut(),
+            ) != 0
+    };
+    if responsive {
+        unsafe { PostMessageW(lookup.1, WM_CLOSE, 0, 0) };
+    }
+    for _ in 0..30 {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    task.abort();
+    assert!(
+        loaded && responsive && output.status.success(),
+        "loaded={loaded}, responsive={responsive}, status={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

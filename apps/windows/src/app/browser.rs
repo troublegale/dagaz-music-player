@@ -450,7 +450,8 @@ impl Dagaz {
         cx.notify();
     }
 
-    pub(super) fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    #[inline(never)]
+    pub(super) fn render_library(&self, cx: &mut Context<Self>) -> AnyElement {
         let status = self.browser.status.borrow().clone();
         let offline = self.browser.section == Section::Offline;
         let count =
@@ -579,6 +580,7 @@ impl Dagaz {
             .child(list)
             .children(more)
             .child(self.transport(&status, cx))
+            .into_any_element()
     }
 
     fn catalog_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
