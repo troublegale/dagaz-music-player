@@ -1,4 +1,4 @@
-param([ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff')][string]$Phase='Pairing')
+param([ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice')][string]$Phase='Pairing')
 $ErrorActionPreference='Stop'
 $repoRoot=(Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $adb=(Resolve-Path -LiteralPath "$repoRoot/.tools/android/platform-tools/adb.exe").Path
@@ -48,10 +48,22 @@ if(!(Test-Path -LiteralPath $cargo)){throw 'Rust Cargo is required for the real-
 & $cargo test -p dagaz-server --test android_pairing --no-run
 if($LASTEXITCODE -ne 0){throw 'Rust Android fixture build failed'}
 $previousMediaFlag=$env:DAGAZ_ANDROID_MEDIA
+$previousWindowsExe=$env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE
 try {
-    if($Phase -in @('ServerPlayback','ServerOffline')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -in @('ServerPlayback','ServerOffline','CrossDevice')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -eq 'CrossDevice'){
+        & $cargo build -p dagaz-windows --features ui
+        if($LASTEXITCODE -ne 0){throw 'Windows client build failed'}
+        $metadata=& $cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+        $env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE=Join-Path $metadata.target_directory 'debug/dagaz-windows.exe'
+    }else{
+        Remove-Item Env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE -ErrorAction SilentlyContinue
+    }
     $process=Start-Process -FilePath $cargo -ArgumentList @('test','-p','dagaz-server','--test','android_pairing','--','--ignored','--nocapture') -WorkingDirectory $repoRoot -WindowStyle Hidden -RedirectStandardOutput "$fixture/a1-server-fixture.log" -RedirectStandardError "$fixture/a1-server-fixture-build.log" -PassThru
-}finally{$env:DAGAZ_ANDROID_MEDIA=$previousMediaFlag}
+}finally{
+    $env:DAGAZ_ANDROID_MEDIA=$previousMediaFlag
+    $env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE=$previousWindowsExe
+}
 $timer=[Diagnostics.Stopwatch]::StartNew()
 while(!(Test-Path -LiteralPath $ready)) {
     if($process.HasExited){throw 'Rust Android fixture failed; see ignored fixture logs'}
@@ -72,10 +84,12 @@ try {
         Invoke-Adb reverse --remove "tcp:$port"
         $linked=$false
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#coldStartWithoutServer' 1 @{server_url=$settings.url;fixture_nonce=$nonce}
+    }elseif($Phase -eq 'CrossDevice'){
+        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id}
     }elseif($Phase -eq 'LibraryEditor'){
         Invoke-Tests 'io.dagaz.player.SafUploadTest' 2 @{server_url=$settings.url;pairing_code=$settings.code}
     }elseif($Phase -eq 'ServerPlayback'){
-        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;alias_track_id=$settings.alias_track_id}
+        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#playsRealServerQualitiesAndOriginalAlias' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;alias_track_id=$settings.alias_track_id}
     }else{Invoke-Tests 'io.dagaz.player.ServerPairingTest' 1 @{server_url=$settings.url;pairing_code=$settings.code}}
     $passed=$true
 } finally {

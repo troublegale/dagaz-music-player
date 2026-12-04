@@ -1,6 +1,17 @@
 mod common;
 use common::TestServer;
 
+#[cfg(windows)]
+struct WindowsPeer(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
+
+#[cfg(windows)]
+impl Drop for WindowsPeer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test]
 #[ignore = "live Android fixture; driven by apps/android/run-device.ps1 -Phase RealServer"]
 async fn android_pairing_fixture() {
@@ -26,6 +37,28 @@ async fn android_pairing_fixture() {
     server.restart().await;
     let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
     let mut settings = serde_json::json!({"url":server.url,"code":code});
+    #[cfg(windows)]
+    let peer = if let Some(exe) = std::env::var_os("DAGAZ_CROSS_DEVICE_WINDOWS_EXE") {
+        let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+        let windows = dagaz_windows::ServerConnection::pair(
+            server.url.parse().unwrap(),
+            &code,
+            "Windows cross-device fixture",
+        )
+        .await
+        .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        windows.save(&profile.path().join("Dagaz")).unwrap();
+        let process = std::process::Command::new(exe)
+            .env("LOCALAPPDATA", profile.path())
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        settings["windows_device_id"] = serde_json::json!(windows.device_id());
+        Some(WindowsPeer(process, profile))
+    } else {
+        None
+    };
     if std::env::var_os("DAGAZ_ANDROID_MEDIA").is_some() {
         let audio = tempfile::tempdir().unwrap();
         let path = audio.path().join("tone.wav");
@@ -111,6 +144,8 @@ async fn android_pairing_fixture() {
         }
     })
     .await;
+    #[cfg(windows)]
+    drop(peer);
     server.finish().await;
     std::fs::remove_file(&ready).unwrap();
     assert_eq!(result.expect("Android fixture timed out").trim(), "ok");
