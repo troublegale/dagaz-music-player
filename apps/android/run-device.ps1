@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro')][string]$Phase='Pairing',
+    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
     [string]$MetroWifiAdb
 )
 $ErrorActionPreference='Stop'
@@ -27,11 +27,23 @@ function Invoke-Tests([string]$Classes,[int]$Count,[hashtable]$Extra=@{}) {
     if(($result -join "`n") -match 'INSTRUMENTATION_STATUS_CODE: -(3|4)\b'){throw 'Android tests were skipped; the existing personal connection was preserved'}
     if(($result -join "`n") -notmatch "OK \($Count tests?\)"){throw 'Android instrumentation did not pass'}
 }
+function Ensure-DebugApk([string]$Package,[string]$Apk) {
+    $installed=& $adb shell pm path $Package
+    if($LASTEXITCODE -eq 0 -and @($installed).Count -eq 1 -and $installed -match '^package:(/[^\s]+\.apk)$'){
+        $remoteFile=$Matches[1]
+        $remoteHash=& $adb shell sha256sum $remoteFile
+        if($LASTEXITCODE -eq 0 -and ($remoteHash -split '\s+')[0] -eq (Get-FileHash -LiteralPath $Apk -Algorithm SHA256).Hash){
+            Write-Output "Identical APK already installed for $Package"
+            return
+        }
+    }
+    # Push-install succeeds on Poco where streaming installation is rejected.
+    Invoke-Adb install --no-streaming -r -t $Apk
+}
 & "$PSScriptRoot/gradlew.bat" -p $PSScriptRoot testDebugUnitTest assembleDebug assembleDebugAndroidTest lintDebug
 if($LASTEXITCODE -ne 0){throw 'Android build/tests/lint failed'}
-# Push-install succeeds on this Poco where ADB's streaming installer is rejected without a prompt.
-Invoke-Adb install --no-streaming -r -t "$PSScriptRoot/app/build/outputs/apk/debug/app-debug.apk"
-Invoke-Adb install --no-streaming -r -t "$PSScriptRoot/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+Ensure-DebugApk 'io.dagaz.player' "$PSScriptRoot/app/build/outputs/apk/debug/app-debug.apk"
+Ensure-DebugApk 'io.dagaz.player.test' "$PSScriptRoot/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
 if($Phase -eq 'Pairing') {
     Invoke-Tests 'io.dagaz.player.PairingTest,io.dagaz.player.ConnectionScreenTest' 2
     return
@@ -60,8 +72,14 @@ $previousMediaFlag=$env:DAGAZ_ANDROID_MEDIA
 $previousWindowsExe=$env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE
 $previousMetroFlag=$env:DAGAZ_ANDROID_METRO
 try {
-    if($Phase -in @('ServerPlayback','ServerOffline','CrossDevice','Metro')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
-    if($Phase -eq 'Metro'){$env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}}else{Remove-Item Env:DAGAZ_ANDROID_METRO -ErrorAction SilentlyContinue}
+    if($Phase -in @('ServerPlayback','ServerOffline','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -eq 'Metro'){
+        $env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}
+    }elseif($Phase -eq 'StreamRecovery'){
+        $env:DAGAZ_ANDROID_METRO='stream'
+    }else{
+        Remove-Item Env:DAGAZ_ANDROID_METRO -ErrorAction SilentlyContinue
+    }
     if($Phase -in @('CrossDevice','Metro')){
         & $cargo build -p dagaz-windows --features ui
         if($LASTEXITCODE -ne 0){throw 'Windows client build failed'}
@@ -102,6 +120,8 @@ try {
         Invoke-Adb reverse --remove "tcp:$port"
         $linked=$false
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#coldStartWithoutServer' 1 @{server_url=$settings.url;fixture_nonce=$nonce}
+    }elseif($Phase -eq 'StreamRecovery'){
+        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#recoversStreamOnSamePhone' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id}
     }elseif($Phase -in @('CrossDevice','Metro')){
         $scenario=if($MetroWifiAdb){'MetroWifi'}else{$Phase}
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id;playback_scenario=$scenario}

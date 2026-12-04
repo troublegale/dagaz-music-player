@@ -26,6 +26,7 @@ import org.junit.Assume.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -33,6 +34,136 @@ import java.util.concurrent.atomic.AtomicLong
 @UnstableApi
 @RunWith(AndroidJUnit4::class)
 class ServerPlaybackTest {
+    @Test fun recoversStreamOnSamePhone(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val address = args.getString("server_url")
+        val code = args.getString("pairing_code")
+        val trackId = args.getString("track_id")
+        assumeNotNull(address, code, trackId)
+        val api = DagazApi(address!!)
+        val track = UUID.fromString(trackId)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val profile = java.io.File(context.noBackupFilesDir, "connection.json")
+        requireEmptyConnectionFixture(profile)
+        val power = context.getSystemService(PowerManager::class.java)
+        assertTrue("Unlock Poco before starting stream recovery", power.isInteractive)
+        @Suppress("DEPRECATION")
+        val awake = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "dagaz:stream-recovery")
+        awake.acquire(120_000)
+        var scenario: ActivityScenario<MainActivity>? = null
+        var controller: MediaController? = null
+        try {
+            val paired = api.pair(code!!, "Android stream recovery fixture")
+            val session = Session(api.baseUrl, paired.deviceId, paired.token)
+            Credentials(context).save(session)
+            scenario = ActivityScenario.launch(MainActivity::class.java)
+            val player = withContext(Dispatchers.Main) {
+                MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
+            }.get(10, TimeUnit.SECONDS)
+            controller = player
+            suspend fun awaitPlayer(message: String, ready: () -> Boolean) {
+                val passed = withTimeoutOrNull(25_000) {
+                    while (!withContext(Dispatchers.Main) {
+                        assertNull(player.playerError)
+                        ready()
+                    }) delay(50)
+                    true
+                }
+                assertTrue(message, passed == true)
+            }
+            val starts = CopyOnWriteArrayList<Long>()
+            withContext(Dispatchers.Main) {
+                player.addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying) starts.add(player.currentPosition)
+                    }
+                })
+            }
+            awaitPlayer("The phone must connect to the coordinator") { DevicePlaybackController.ui.value.connected }
+            val repo = DownloadRepository.get(context, session)
+            assertNull(withContext(Dispatchers.IO) { repo.ready(track.toString()) })
+            val queue = QueueUpdate(listOf(track), listOf(0), 0, 0, Repeat.off)
+            val start = api.playbackCommand(session, PlaybackCommand(
+                UUID.randomUUID(), api.playbackState(session).epoch, PlaybackAction.play_here,
+                Wire.json.encodeToJsonElement(queue).jsonObject
+            ))
+            awaitPlayer("Stream did not start with a partial buffer") {
+                player.isPlaying && player.currentPosition >= 500 && player.bufferedPosition < player.duration
+            }
+            awaitPlayer("The first outage must be visible while the buffer is still playing") {
+                !DevicePlaybackController.ui.value.connected && player.isPlaying
+            }
+            val offlinePosition = withContext(Dispatchers.Main) { player.currentPosition }
+            awaitPlayer("Playback must advance from the buffer while offline") {
+                !DevicePlaybackController.ui.value.connected && player.currentPosition >= offlinePosition + 250
+            }
+            awaitPlayer("The buffer must run out while play remains requested") {
+                !DevicePlaybackController.ui.value.connected && player.playWhenReady && !player.isPlaying &&
+                    player.playbackState == Player.STATE_BUFFERING
+            }
+            val stalledPosition = withContext(Dispatchers.Main) { player.currentPosition }
+            val startsAtStall = starts.size
+            assertTrue(stalledPosition > offlinePosition)
+            awaitPlayer("The stream must resume without rewinding after reconnect") {
+                DevicePlaybackController.ui.value.connected && player.isPlaying &&
+                    player.currentPosition >= stalledPosition + 300
+            }
+            val restartedAt = starts.getOrNull(startsAtStall)
+            assertNotNull("Resume must start the native player after buffering", restartedAt)
+            assertTrue(
+                "The stream stalled at $stalledPosition ms and started again at $restartedAt ms",
+                kotlin.math.abs(requireNotNull(restartedAt) - stalledPosition) <= 500
+            )
+            val resumed = api.playbackState(session)
+            assertEquals(start.epoch, resumed.epoch)
+            assertEquals(paired.deviceId, resumed.ownerDeviceId)
+            assertEquals(queue.queue, resumed.queue)
+            assertFalse(resumed.paused)
+            val resumedPosition = withContext(Dispatchers.Main) { player.currentPosition }
+
+            withContext(Dispatchers.Main) { player.seekTo(32_000) }
+            awaitPlayer("Seek must reach the second streamed segment") {
+                player.isPlaying && player.currentPosition >= 32_000
+            }
+            awaitPlayer("The second outage must occur before pausing") { !DevicePlaybackController.ui.value.connected }
+            withContext(Dispatchers.Main) { player.pause() }
+            awaitPlayer("Offline pause must stop audio") { !player.playWhenReady && !player.isPlaying }
+            val startsAtPause = starts.size
+            val pausePosition = withContext(Dispatchers.Main) { player.currentPosition }
+            awaitPlayer("The phone must reconnect and refill without starting audio") {
+                DevicePlaybackController.ui.value.connected && player.playbackState == Player.STATE_READY
+            }
+            val paused = withTimeout(12_000) {
+                var state = api.playbackState(session)
+                while (!state.paused || kotlin.math.abs(state.positionMs - pausePosition) > 500) {
+                    delay(200)
+                    state = api.playbackState(session)
+                }
+                state
+            }
+            assertEquals(paired.deviceId, paused.ownerDeviceId)
+            assertEquals(queue.queue, paused.queue)
+            assertEquals(startsAtPause, starts.size)
+            withContext(Dispatchers.Main) {
+                assertFalse(player.playWhenReady)
+                assertFalse(player.isPlaying)
+                assertTrue(kotlin.math.abs(player.currentPosition - pausePosition) <= 500)
+            }
+            android.util.Log.i(
+                "DagazCrossDevice",
+                "stream owner unchanged, buffered=$offlinePosition->$stalledPosition " +
+                    "restarted=$restartedAt advanced=$resumedPosition paused=$pausePosition/${paused.positionMs}"
+            )
+        } finally {
+            withContext(Dispatchers.Main) { controller?.let { it.clearMediaItems(); it.release() } }
+            scenario?.close()
+            context.stopService(android.content.Intent(context, PlaybackService::class.java))
+            android.util.AtomicFile(profile).delete()
+            java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("dagaz.connection") }
+            if (awake.isHeld) awake.release()
+        }
+    }
+
     @Test fun transfersBetweenWindowsAndAndroid(): Unit = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val address = args.getString("server_url")

@@ -1,10 +1,16 @@
 use dagaz_protocol::{PlaybackAction, PlaybackCommand, PlaybackState, QueueUpdate, Repeat};
 use dagaz_windows::ServerConnection;
 use std::{net::SocketAddr, time::Duration};
-use tokio::{net::TcpListener, sync::watch, task::JoinSet, time};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
+    time,
+};
 use uuid::Uuid;
 
-pub async fn phone_link(upstream: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+pub async fn phone_link(upstream: SocketAddr, slow: bool) -> (SocketAddr, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (link, mut online) = watch::channel(true);
@@ -21,8 +27,13 @@ pub async fn phone_link(upstream: SocketAddr) -> (SocketAddr, watch::Sender<bool
                     let Ok((mut phone, _)) = incoming else { break; };
                     if *online.borrow() {
                         streams.spawn(async move {
-                            let mut server = tokio::net::TcpStream::connect(upstream).await?;
-                            tokio::io::copy_bidirectional(&mut phone, &mut server).await
+                            let mut server = TcpStream::connect(upstream).await?;
+                            if slow {
+                                copy_slowly(&mut phone, &mut server).await
+                            } else {
+                                tokio::io::copy_bidirectional(&mut phone, &mut server).await?;
+                                Ok(())
+                            }
                         });
                     }
                 }
@@ -31,6 +42,28 @@ pub async fn phone_link(upstream: SocketAddr) -> (SocketAddr, watch::Sender<bool
         }
     });
     (address, link)
+}
+
+async fn copy_slowly(phone: &mut TcpStream, server: &mut TcpStream) -> std::io::Result<()> {
+    let (mut requests, mut replies) = phone.split();
+    let (mut responses, mut upstream) = server.split();
+    let send_requests = async {
+        tokio::io::copy(&mut requests, &mut upstream).await?;
+        upstream.shutdown().await
+    };
+    let send_responses = async {
+        let mut bytes = [0; 8192];
+        loop {
+            let count = responses.read(&mut bytes).await?;
+            if count == 0 {
+                return replies.shutdown().await;
+            }
+            replies.write_all(&bytes[..count]).await?;
+            time::sleep(Duration::from_millis(70)).await;
+        }
+    };
+    tokio::try_join!(send_requests, send_responses)?;
+    Ok(())
 }
 
 type MetroResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -50,6 +83,45 @@ async fn state_when(
         }
     })
     .await?
+}
+
+pub async fn stream_recovery(
+    observer: &ServerConnection,
+    link: watch::Sender<bool>,
+    track: Uuid,
+) -> MetroResult<()> {
+    let started = state_when(observer, Duration::from_secs(30), |state| {
+        state.track_id == Some(track)
+            && state.last_report_sequence > 0
+            && !state.paused
+            && state.position_ms >= 1_200
+    })
+    .await?;
+    link.send(false)?;
+    println!(
+        "Stream recovery: first cut at reported position {}",
+        started.position_ms
+    );
+    time::sleep(Duration::from_secs(14)).await;
+    link.send(true)?;
+    println!("Stream recovery: link restored after 14 seconds");
+    let sought = state_when(observer, Duration::from_secs(55), |state| {
+        state.epoch > started.epoch
+            && state.owner_device_id == started.owner_device_id
+            && state.track_id == Some(track)
+            && state.last_report_sequence > 0
+            && !state.paused
+            && state.position_ms >= 33_000
+    })
+    .await?;
+    link.send(false)?;
+    println!(
+        "Stream recovery: second cut for pause at reported position {}",
+        sought.position_ms
+    );
+    time::sleep(Duration::from_secs(6)).await;
+    link.send(true)?;
+    std::future::pending::<MetroResult<()>>().await
 }
 
 pub async fn takeover(

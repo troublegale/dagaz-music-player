@@ -60,6 +60,7 @@ async fn android_pairing_fixture() {
     let mut settings = serde_json::json!({"url":server.url,"code":code});
     let metro_mode = std::env::var("DAGAZ_ANDROID_METRO").ok();
     let wifi_metro = metro_mode.as_deref() == Some("wifi");
+    let stream_recovery = metro_mode.as_deref() == Some("stream");
     #[cfg(windows)]
     let peer = if let Some(exe) = std::env::var_os("DAGAZ_CROSS_DEVICE_WINDOWS_EXE") {
         let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
@@ -89,7 +90,13 @@ async fn android_pairing_fixture() {
     if std::env::var_os("DAGAZ_ANDROID_MEDIA").is_some() {
         let audio = tempfile::tempdir().unwrap();
         let path = audio.path().join("tone.wav");
-        let duration = if wifi_metro { 120 } else { 30 };
+        let duration = if wifi_metro {
+            120
+        } else if stream_recovery {
+            75
+        } else {
+            30
+        };
         fixture_tone(
             &server,
             &path,
@@ -163,23 +170,33 @@ async fn android_pairing_fixture() {
     let result = {
         #[cfg(windows)]
         let metro = if metro_mode.is_some() {
-            let peer = peer.as_ref().expect("Metro requires the Windows client");
             let link = if wifi_metro {
                 None
             } else {
                 let upstream = server.url.strip_prefix("http://").unwrap().parse().unwrap();
-                let (address, link) = metro::phone_link(upstream).await;
+                let (address, link) = metro::phone_link(upstream, stream_recovery).await;
                 settings["url"] = serde_json::json!(format!("http://{address}"));
                 Some(link)
             };
             let phone_track = serde_json::from_value(settings["track_id"].clone()).unwrap();
             let other_track = serde_json::from_value(settings["alias_track_id"].clone()).unwrap();
-            Some(metro::takeover(
-                &peer.connection,
-                link,
-                phone_track,
-                other_track,
-            ))
+            let server = &server;
+            let peer = peer.as_ref();
+            Some(async move {
+                if stream_recovery {
+                    let code = dagaz_server::new_pairing_code(&server.db).await?;
+                    let observer = dagaz_windows::ServerConnection::pair(
+                        server.url.parse()?,
+                        &code,
+                        "Stream recovery observer",
+                    )
+                    .await?;
+                    metro::stream_recovery(&observer, link.unwrap(), phone_track).await
+                } else {
+                    let peer = peer.expect("Metro requires the Windows client");
+                    metro::takeover(&peer.connection, link, phone_track, other_track).await
+                }
+            })
         } else {
             None
         };
