@@ -451,12 +451,22 @@ pub async fn run_jobs(
     state: Arc<AppState>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), AppError> {
-    sqlx::query("UPDATE jobs SET status='queued' WHERE status='running'")
-        .execute(&state.db)
-        .await?;
+    let mut recover = true;
     loop {
         if *shutdown.borrow() {
             return Ok(());
+        }
+        let Some(publication) = crate::maintenance::publication(&state.config)? else {
+            tokio::select! {
+                _ = shutdown.changed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+            }
+        };
+        if recover {
+            sqlx::query("UPDATE jobs SET status='queued' WHERE status='running'")
+                .execute(&state.db)
+                .await?;
+            recover = false;
         }
         let job:Option<JobRow>=sqlx::query_as("UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=(SELECT id FROM jobs WHERE status='queued' AND not_before<=? ORDER BY CASE WHEN kind='transcode' THEN 1 ELSE 0 END,rowid LIMIT 1) RETURNING *").bind(crate::unix_time()?).fetch_optional(&state.db).await?;
         if let Some(job) = job {
@@ -517,6 +527,7 @@ pub async fn run_jobs(
             }
             crate::events::job_changed(&state, &job.id);
         } else {
+            drop(publication);
             tokio::select! {
                 changed=shutdown.changed()=>{if changed.is_err(){return Ok(());}},
                 _=state.job_notify.notified()=>{},

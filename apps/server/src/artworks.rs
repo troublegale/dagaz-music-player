@@ -208,6 +208,7 @@ pub(crate) async fn get(
 ) -> Result<Response, AppError> {
     let Path(id) = path.map_err(|_| AppError::invalid("Invalid artwork ID"))?;
     let Query(query) = query.map_err(|_| AppError::invalid("Invalid thumbnail size"))?;
+    let _admission = state.storage_reads.read().await;
     if query.size.is_some_and(|size| size != 256) {
         return Err(AppError::invalid("Supported thumbnail size is 256"));
     }

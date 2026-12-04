@@ -60,9 +60,13 @@ pub(crate) async fn create(
                     .await?;
             if exists {
                 Some(
-                    sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(sequence),1) FROM changes")
-                        .fetch_one(&mut *tx)
-                        .await?,
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT MAX(COALESCE(MAX(sequence),1),
+                         (SELECT CAST(value AS INTEGER) FROM server_meta WHERE key='sync_floor'))
+                         FROM changes",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?,
                 )
             } else {
                 None
@@ -143,14 +147,28 @@ pub(crate) async fn get(
     .bind(id.to_string())
     .fetch_optional(&state.db)
     .await?;
-    let (quality, selection_revision, expires) =
-        row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "not_found", "Manifest not found"))?;
-    if expires <= crate::unix_time()? {
-        return Err(AppError::new(
+    let expired = || {
+        AppError::new(
             StatusCode::GONE,
             "manifest_expired",
             "Manifest expired; create a fresh snapshot",
-        ));
+        )
+    };
+    let Some((quality, selection_revision, expires)) = row else {
+        let existed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM idempotency WHERE route='manifest' AND result_id=?)",
+        )
+        .bind(id.to_string())
+        .fetch_one(&state.db)
+        .await?;
+        return Err(if existed {
+            expired()
+        } else {
+            AppError::new(StatusCode::NOT_FOUND, "not_found", "Manifest not found")
+        });
+    };
+    if expires <= crate::unix_time()? {
+        return Err(expired());
     }
     let quality: Quality = serde_json::from_value(serde_json::Value::String(quality))?;
     let rows:Vec<(i64,String,i64)>=sqlx::query_as("SELECT position,track_id,revision FROM manifest_items WHERE manifest_id=? AND position>? ORDER BY position LIMIT ?").bind(id.to_string()).bind(after).bind(i64::from(limit)+1).fetch_all(&state.db).await?;

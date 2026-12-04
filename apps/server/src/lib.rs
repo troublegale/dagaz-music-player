@@ -4,6 +4,7 @@ mod config;
 mod events;
 mod jobs;
 mod library;
+pub mod maintenance;
 mod manifests;
 mod media;
 mod operations;
@@ -40,6 +41,7 @@ pub struct AppState {
     media_slots: Arc<tokio::sync::Semaphore>,
     artwork_slots: tokio::sync::Semaphore,
     active_reads: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    storage_reads: tokio::sync::RwLock<()>,
 }
 impl AppState {
     pub fn close_event_streams(&self) {
@@ -202,6 +204,7 @@ pub async fn open_state(
         media_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         artwork_slots: tokio::sync::Semaphore::new(1),
         active_reads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        storage_reads: tokio::sync::RwLock::new(()),
     }))
 }
 
@@ -287,5 +290,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            maintenance::guard_mutation,
+        ))
         .with_state(state)
 }

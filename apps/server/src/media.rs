@@ -195,6 +195,7 @@ pub(crate) async fn stream(
 ) -> Result<axum::response::Response, AppError> {
     let Path(id) = path.map_err(|_| AppError::invalid("Invalid track ID"))?;
     let Query(query) = query.map_err(|_| AppError::invalid("Revision and quality are required"))?;
+    let _admission = state.storage_reads.read().await;
     let media = resolve(&state, id, query.revision, query.quality).await?;
     let row = &media.revision;
     if let Some(condition) = headers.get(header::IF_MATCH)

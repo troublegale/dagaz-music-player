@@ -246,3 +246,4 @@ Tests: `cargo test -p dagaz-server --test qualities --test manifests`.
 Windows test defaults use ignored `.tools/ffmpeg/ffmpeg-9.1-essentials_build/bin`;
 `DAGAZ_TEST_FFMPEG` / `DAGAZ_TEST_FFPROBE` override those paths. On Linux tests use
 PATH. Client download storage and shared offline pins remain A3/W3 work.
+[Backup, restore and diagnostics](../../docs/backup.md).

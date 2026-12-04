@@ -70,11 +70,26 @@ pub(crate) async fn effective(
     if quality == Quality::Original {
         return Ok(quality);
     }
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let job = ensure(&mut tx, id, revision, quality).await?;
-    tx.commit().await?;
-    state.job_notify.notify_one();
-    let (status,effective):(String,Option<String>)=sqlx::query_as("SELECT j.status,q.effective_quality FROM quality_jobs q JOIN jobs j ON j.id=q.job_id WHERE q.job_id=?").bind(job.to_string()).fetch_one(&state.db).await?;
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT j.id,j.status,q.effective_quality FROM quality_jobs q JOIN jobs j ON j.id=q.job_id WHERE q.track_id=? AND q.revision=? AND q.profile=?"
+    ).bind(id.to_string()).bind(revision).bind(name(quality)).fetch_optional(&state.db).await?;
+    let (job, status, effective) = if let Some((job, status, effective)) = row {
+        (
+            job.parse()
+                .map_err(|_| AppError::internal("Invalid quality job ID"))?,
+            status,
+            effective,
+        )
+    } else {
+        let _publication =
+            crate::maintenance::publication(&state.config)?.ok_or_else(crate::maintenance::busy)?;
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let job = ensure(&mut tx, id, revision, quality).await?;
+        tx.commit().await?;
+        state.job_notify.notify_one();
+        let (status,effective):(String,Option<String>)=sqlx::query_as("SELECT j.status,q.effective_quality FROM quality_jobs q JOIN jobs j ON j.id=q.job_id WHERE q.job_id=?").bind(job.to_string()).fetch_one(&state.db).await?;
+        (job, status, effective)
+    };
     if status == "succeeded" {
         return serde_json::from_value(serde_json::Value::String(
             effective.ok_or_else(|| AppError::internal("Ready quality has no representation"))?,

@@ -56,6 +56,7 @@ impl UploadRow {
             "processing" => UploadStatus::Processing,
             "completed" => UploadStatus::Completed,
             "failed" => UploadStatus::Failed,
+            "expired" => UploadStatus::Expired,
             _ => return Err(AppError::internal("Invalid upload state in database")),
         };
         Ok(UploadState {
@@ -73,15 +74,17 @@ impl UploadRow {
         })
     }
     fn writable(&self) -> Result<(), AppError> {
-        if self.status != "uploading" {
-            return Err(conflict("Upload is no longer writable"));
-        }
-        if self.expires_at <= crate::unix_time()? {
+        if self.status == "expired"
+            || (self.status == "uploading" && self.expires_at <= crate::unix_time()?)
+        {
             return Err(AppError::new(
                 StatusCode::GONE,
                 "upload_expired",
                 "Upload expired; start a new upload",
             ));
+        }
+        if self.status != "uploading" {
+            return Err(conflict("Upload is no longer writable"));
         }
         Ok(())
     }
