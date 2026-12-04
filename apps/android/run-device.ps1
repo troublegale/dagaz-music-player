@@ -1,4 +1,7 @@
-param([ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice')][string]$Phase='Pairing')
+param(
+    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro')][string]$Phase='Pairing',
+    [string]$MetroWifiAdb
+)
 $ErrorActionPreference='Stop'
 $repoRoot=(Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $adb=(Resolve-Path -LiteralPath "$repoRoot/.tools/android/platform-tools/adb.exe").Path
@@ -6,6 +9,12 @@ $fixture=(Resolve-Path -LiteralPath "$repoRoot/.superpowers/sdd/2026-11-18-dagaz
 function Invoke-Adb {
     & $adb @args
     if($LASTEXITCODE -ne 0){throw 'ADB command failed'}
+}
+if($MetroWifiAdb){
+    if($Phase -ne 'Metro' -or $MetroWifiAdb -notmatch '^\d+\.\d+\.\d+\.\d+:\d+$'){throw 'Metro Wi-Fi mode needs a wireless ADB endpoint'}
+    $usbSerial=Invoke-Adb shell getprop ro.serialno
+    $wifiSerial=& $adb -s $MetroWifiAdb shell getprop ro.serialno
+    if($LASTEXITCODE -ne 0 -or !$usbSerial -or $usbSerial -ne $wifiSerial){throw 'USB and wireless ADB must reach the same phone'}
 }
 function Invoke-Tests([string]$Classes,[int]$Count,[hashtable]$Extra=@{}) {
     $instrumentArgs=@('shell','am','instrument','-w','-r','-e','class',$Classes)
@@ -49,9 +58,11 @@ if(!(Test-Path -LiteralPath $cargo)){throw 'Rust Cargo is required for the real-
 if($LASTEXITCODE -ne 0){throw 'Rust Android fixture build failed'}
 $previousMediaFlag=$env:DAGAZ_ANDROID_MEDIA
 $previousWindowsExe=$env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE
+$previousMetroFlag=$env:DAGAZ_ANDROID_METRO
 try {
-    if($Phase -in @('ServerPlayback','ServerOffline','CrossDevice')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
-    if($Phase -eq 'CrossDevice'){
+    if($Phase -in @('ServerPlayback','ServerOffline','CrossDevice','Metro')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -eq 'Metro'){$env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}}else{Remove-Item Env:DAGAZ_ANDROID_METRO -ErrorAction SilentlyContinue}
+    if($Phase -in @('CrossDevice','Metro')){
         & $cargo build -p dagaz-windows --features ui
         if($LASTEXITCODE -ne 0){throw 'Windows client build failed'}
         $metadata=& $cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -63,6 +74,7 @@ try {
 }finally{
     $env:DAGAZ_ANDROID_MEDIA=$previousMediaFlag
     $env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE=$previousWindowsExe
+    $env:DAGAZ_ANDROID_METRO=$previousMetroFlag
 }
 $timer=[Diagnostics.Stopwatch]::StartNew()
 while(!(Test-Path -LiteralPath $ready)) {
@@ -75,17 +87,24 @@ $serverUri=[Uri]$settings.url
 if($serverUri.Host -ne '127.0.0.1'){throw 'Fixture must be loopback'}
 $port=$serverUri.Port
 $passed=$false
-Invoke-Adb reverse "tcp:$port" "tcp:$port"
-$linked=$true
+$linked=$false
 try {
+    if($MetroWifiAdb){
+        & $adb -s $MetroWifiAdb reverse "tcp:$port" "tcp:$port"
+        if($LASTEXITCODE -ne 0){throw 'Could not set up the Wi-Fi tunnel'}
+    }else{
+        Invoke-Adb reverse "tcp:$port" "tcp:$port"
+    }
+    $linked=$true
     if($Phase -eq 'ServerOffline'){
         $nonce=[guid]::NewGuid().ToString()
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#downloadFixture' 1 @{server_url=$settings.url;pairing_code=$settings.code;album_id=$settings.album_id;playlist_id=$settings.playlist_id;fixture_nonce=$nonce}
         Invoke-Adb reverse --remove "tcp:$port"
         $linked=$false
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#coldStartWithoutServer' 1 @{server_url=$settings.url;fixture_nonce=$nonce}
-    }elseif($Phase -eq 'CrossDevice'){
-        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id}
+    }elseif($Phase -in @('CrossDevice','Metro')){
+        $scenario=if($MetroWifiAdb){'MetroWifi'}else{$Phase}
+        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id;playback_scenario=$scenario}
     }elseif($Phase -eq 'LibraryEditor'){
         Invoke-Tests 'io.dagaz.player.SafUploadTest' 2 @{server_url=$settings.url;pairing_code=$settings.code}
     }elseif($Phase -eq 'ServerPlayback'){
@@ -94,7 +113,9 @@ try {
     $passed=$true
 } finally {
     Set-Content -LiteralPath $finished -Value $(if($passed){'ok'}else{'failed'})
-    if($linked){Invoke-Adb reverse --remove "tcp:$port"}
+    if($linked -and ((Invoke-Adb reverse --list) -match "\btcp:$port\s+tcp:$port\s*$")){
+        Invoke-Adb reverse --remove "tcp:$port"
+    }
 }
 if(!$process.WaitForExit(15000)){throw 'Rust fixture did not finish cleanup'}
 if($process.ExitCode -ne 0){throw 'Rust fixture reported failure'}

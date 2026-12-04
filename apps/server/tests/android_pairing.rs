@@ -2,14 +2,35 @@ mod common;
 use common::TestServer;
 
 #[cfg(windows)]
-struct WindowsPeer(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
+#[path = "android_pairing/metro.rs"]
+mod metro;
+
+#[cfg(windows)]
+struct WindowsPeer {
+    process: std::process::Child,
+    _profile: tempfile::TempDir,
+    connection: dagaz_windows::ServerConnection,
+}
 
 #[cfg(windows)]
 impl Drop for WindowsPeer {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
+}
+
+fn fixture_tone(server: &TestServer, path: &std::path::Path, filter: &str, codec: &str) {
+    assert!(
+        std::process::Command::new(&server.config.ffmpeg_path)
+            .args([
+                "-nostdin", "-v", "error", "-f", "lavfi", "-i", filter, "-c:a", codec
+            ])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[tokio::test]
@@ -37,6 +58,8 @@ async fn android_pairing_fixture() {
     server.restart().await;
     let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
     let mut settings = serde_json::json!({"url":server.url,"code":code});
+    let metro_mode = std::env::var("DAGAZ_ANDROID_METRO").ok();
+    let wifi_metro = metro_mode.as_deref() == Some("wifi");
     #[cfg(windows)]
     let peer = if let Some(exe) = std::env::var_os("DAGAZ_CROSS_DEVICE_WINDOWS_EXE") {
         let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
@@ -55,30 +78,23 @@ async fn android_pairing_fixture() {
             .spawn()
             .unwrap();
         settings["windows_device_id"] = serde_json::json!(windows.device_id());
-        Some(WindowsPeer(process, profile))
+        Some(WindowsPeer {
+            process,
+            _profile: profile,
+            connection: windows,
+        })
     } else {
         None
     };
     if std::env::var_os("DAGAZ_ANDROID_MEDIA").is_some() {
         let audio = tempfile::tempdir().unwrap();
         let path = audio.path().join("tone.wav");
-        assert!(
-            std::process::Command::new(&server.config.ffmpeg_path)
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=440:sample_rate=44100:duration=30",
-                    "-c:a",
-                    "pcm_s16le"
-                ])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
+        let duration = if wifi_metro { 120 } else { 30 };
+        fixture_tone(
+            &server,
+            &path,
+            &format!("sine=frequency=440:sample_rate=22050:duration={duration}"),
+            "pcm_s16le",
         );
         use lofty::{
             file::{AudioFile, TaggedFileExt},
@@ -98,7 +114,18 @@ async fn android_pairing_fixture() {
             .unwrap();
         let track =
             common::audio::import_bytes(&server, "tone.wav", std::fs::read(path).unwrap()).await;
-        let alias = common::audio::import(&server, "profiles/low.mp3").await;
+        let alias = if wifi_metro {
+            let path = audio.path().join("windows.mp3");
+            fixture_tone(
+                &server,
+                &path,
+                "sine=frequency=660:sample_rate=44100:duration=120",
+                "libmp3lame",
+            );
+            common::audio::import_bytes(&server, "windows.mp3", std::fs::read(path).unwrap()).await
+        } else {
+            common::audio::import(&server, "profiles/low.mp3").await
+        };
         for id in [track.id, alias.id] {
             let jobs: Vec<String> =
                 sqlx::query_scalar("SELECT job_id FROM quality_jobs WHERE track_id=?")
@@ -133,20 +160,58 @@ async fn android_pairing_fixture() {
         assert_eq!(response.status(), 200);
         settings["playlist_id"] = serde_json::json!(playlist.id);
     }
-    std::fs::write(&ready, settings.to_string()).unwrap();
-    println!("Android fixture ready; secrets remain in the ignored fixture file");
-    let result = tokio::time::timeout(std::time::Duration::from_secs(180), async {
-        loop {
-            if finished.exists() {
-                break std::fs::read_to_string(&finished).unwrap();
+    let result = {
+        #[cfg(windows)]
+        let metro = if metro_mode.is_some() {
+            let peer = peer.as_ref().expect("Metro requires the Windows client");
+            let link = if wifi_metro {
+                None
+            } else {
+                let upstream = server.url.strip_prefix("http://").unwrap().parse().unwrap();
+                let (address, link) = metro::phone_link(upstream).await;
+                settings["url"] = serde_json::json!(format!("http://{address}"));
+                Some(link)
+            };
+            let phone_track = serde_json::from_value(settings["track_id"].clone()).unwrap();
+            let other_track = serde_json::from_value(settings["alias_track_id"].clone()).unwrap();
+            Some(metro::takeover(
+                &peer.connection,
+                link,
+                phone_track,
+                other_track,
+            ))
+        } else {
+            None
+        };
+        std::fs::write(&ready, settings.to_string()).unwrap();
+        println!("Android fixture ready; secrets remain in the ignored fixture file");
+        let completion = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            loop {
+                if finished.exists() {
+                    break std::fs::read_to_string(&finished).unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        });
+        #[cfg(windows)]
+        {
+            if let Some(metro) = metro {
+                tokio::select! {
+                    result = completion => result.map_err(|error| error.to_string()),
+                    result = metro => Err(result.expect_err("Metro link ended unexpectedly").to_string()),
+                }
+            } else {
+                completion.await.map_err(|error| error.to_string())
+            }
         }
-    })
-    .await;
+        #[cfg(not(windows))]
+        {
+            completion.await.map_err(|error| error.to_string())
+        }
+    };
     #[cfg(windows)]
     drop(peer);
     server.finish().await;
     std::fs::remove_file(&ready).unwrap();
-    assert_eq!(result.expect("Android fixture timed out").trim(), "ok");
+    assert_eq!(result.expect("Android fixture failed").trim(), "ok");
 }

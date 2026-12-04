@@ -49,7 +49,7 @@ class DagazApi(address: String) {
     val baseUrl: String = origin.toString()
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .callTimeout(10, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).build()
-    private val sockets by lazy { http.newBuilder().pingInterval(15, TimeUnit.SECONDS).build() }
+    private val sockets by lazy { http.newBuilder().pingInterval(5, TimeUnit.SECONDS).build() }
 
     suspend fun pair(code: String, deviceName: String): PairResponse {
         if (code.isEmpty() || code.toByteArray().size > 128 || code.any(Char::isISOControl) || deviceName.isBlank() || deviceName.toByteArray().size > 128 || deviceName.any(Char::isISOControl)) throw ClientException(Failure.InvalidInput)

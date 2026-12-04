@@ -3,11 +3,26 @@ package io.dagaz.player
 import io.dagaz.player.api.PlaybackState
 import io.dagaz.player.api.Repeat
 import io.dagaz.player.playback.PlaybackFence
+import io.dagaz.player.playback.awaitNetworkOrRetry
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.UUID
 
 class DevicePlaybackTest {
+    @Test fun restoredNetworkWakesReconnectDelay() = runBlocking {
+        val network = Channel<Unit>(Channel.CONFLATED)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { awaitNetworkOrRetry(network, 30_000) }
+        assertFalse(waiting.isCompleted)
+        network.send(Unit)
+        assertTrue(withTimeout(1_000) { waiting.await() })
+        assertFalse(awaitNetworkOrRetry(network, 1))
+    }
+
     @Test fun reconcileBeforeProgress() {
         val phone = UUID.randomUUID()
         val track = UUID.randomUUID()

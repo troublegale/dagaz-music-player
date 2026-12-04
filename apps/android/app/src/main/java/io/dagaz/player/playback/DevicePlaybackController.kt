@@ -1,6 +1,8 @@
 package io.dagaz.player.playback
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -11,10 +13,17 @@ import io.dagaz.player.api.*
 import io.dagaz.player.auth.Credentials
 import kotlinx.coroutines.*
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.*
 import java.util.UUID
 import kotlin.random.Random
+
+private const val MAX_RECONNECT_DELAY_MS = 5_000L
+
+internal suspend fun awaitNetworkOrRetry(network: ReceiveChannel<Unit>, delayMs: Long): Boolean =
+    withTimeoutOrNull(delayMs.coerceAtMost(MAX_RECONNECT_DELAY_MS)) { network.receive() } != null
 
 internal data class DevicesUi(
     val devices: List<Device> = emptyList(),
@@ -106,6 +115,15 @@ internal class DevicePlaybackController(
             session = credentials
         }
         val client = api ?: return
+        val network = Channel<Unit>(Channel.CONFLATED)
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(current: Network) {
+                network.trySend(Unit)
+            }
+        }
+        val watchingNetwork = connectivity != null &&
+            runCatching { connectivity.registerDefaultNetworkCallback(callback) }.isSuccess
         var retry = 1000L
         try {
             while (currentCoroutineContext().isActive) {
@@ -117,6 +135,7 @@ internal class DevicePlaybackController(
                             if (event.type != "playback_state" || event.state == null) throw ClientException(Failure.InvalidResponse)
                             reconciled = true
                             retry = 1000
+                            network.tryReceive()
                         }
                         event(event)
                     }
@@ -137,10 +156,12 @@ internal class DevicePlaybackController(
                 reporting?.cancel()
                 if (phase != null || ready != null) cancelPhase()
                 mutableUi.update { it.copy(connected = false) }
-                delay(retry + Random.nextLong(retry / 5 + 1))
-                retry = (retry * 2).coerceAtMost(30_000)
+                retry = if (awaitNetworkOrRetry(network, retry + Random.nextLong(retry / 5 + 1))) 1000
+                else (retry * 2).coerceAtMost(MAX_RECONNECT_DELAY_MS)
             }
         } finally {
+            if (watchingNetwork) connectivity?.unregisterNetworkCallback(callback)
+            network.close()
             fence?.disconnect()
             reporting?.cancel()
             mutableUi.update { it.copy(connected = false) }

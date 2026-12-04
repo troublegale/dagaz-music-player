@@ -13,6 +13,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.dagaz.player.api.*
 import io.dagaz.player.auth.Credentials
+import io.dagaz.player.downloads.DagazDownloadService
+import io.dagaz.player.downloads.DownloadRepository
 import io.dagaz.player.playback.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.buildJsonObject
@@ -41,6 +43,9 @@ class ServerPlaybackTest {
         val api = DagazApi(address!!)
         val track = UUID.fromString(trackId)
         val windows = UUID.fromString(windowsId)
+        val scenarioName = args.getString("playback_scenario")
+        val metroWifi = scenarioName == "MetroWifi"
+        val metro = metroWifi || scenarioName == "Metro"
         val context = ApplicationProvider.getApplicationContext<Context>()
         val profile = java.io.File(context.noBackupFilesDir, "connection.json")
         requireEmptyConnectionFixture(profile)
@@ -48,11 +53,13 @@ class ServerPlaybackTest {
         assertTrue("Unlock Poco before starting handoff", power.isInteractive)
         @Suppress("DEPRECATION")
         val awake = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "dagaz:cross-device")
-        awake.acquire(120000)
+        awake.acquire(if (metroWifi) 150_000 else 120_000)
         var scenario: ActivityScenario<MainActivity>? = null
         var controller: MediaController? = null
         val starts = AtomicInteger()
         val startPosition = AtomicLong()
+        var selection: String? = null
+        var downloads: DownloadRepository? = null
         try {
             val paired = api.pair(code!!, "Android cross-device fixture")
             val session = Session(api.baseUrl, paired.deviceId, paired.token)
@@ -75,6 +82,16 @@ class ServerPlaybackTest {
             }
             withTimeout(12_000) {
                 while (api.devices(session).count { it.online && it.id in setOf(windows, paired.deviceId) } != 2) delay(100)
+            }
+            if (metro) {
+                val repo = DownloadRepository.get(context, session)
+                downloads = repo
+                selection = repo.enqueue(SelectionKind.track, track, Quality.original, "Metro fixture")
+                withTimeout(25_000) {
+                    while (!withContext(Dispatchers.IO) {
+                        repo.ready(track.toString())?.let { repo.cache.isCached(it.cacheKey, 0, it.byteLength) } == true
+                    }) delay(100)
+                }
             }
             val queue = QueueUpdate(listOf(track, track), listOf(1, 0), 1, 3_000, Repeat.all, 42)
             api.playbackCommand(session, PlaybackCommand(
@@ -105,6 +122,10 @@ class ServerPlaybackTest {
             val phone = playing(paired.deviceId)
             assertTrue(withContext(Dispatchers.Main) { player.isPlaying })
             assertEquals(1, starts.get())
+            if (metro) {
+                verifyOfflineTakeover(api, session, windows, player, starts, phone, metroWifi)
+                return@runBlocking
+            }
             val outgoing = transfer(phone.epoch, windows)
             api.playbackCommand(session, outgoing)
             val pc = playing(windows)
@@ -137,13 +158,98 @@ class ServerPlaybackTest {
             }
             assertFalse(withContext(Dispatchers.Main) { player.isPlaying })
         } finally {
-            withContext(Dispatchers.Main) { controller?.let { it.stop(); it.clearMediaItems(); it.release() } }
+            withContext(Dispatchers.Main) {
+                controller?.let {
+                    if (!metro) it.stop()
+                    it.clearMediaItems()
+                    it.release()
+                }
+            }
             scenario?.close()
             context.stopService(android.content.Intent(context, PlaybackService::class.java))
+            val repo = downloads
+            if (repo != null) {
+                withContext(Dispatchers.IO) {
+                    androidx.work.WorkManager.getInstance(context)
+                        .cancelUniqueWork("downloads-${repo.scope}").result.get(10, TimeUnit.SECONDS)
+                }
+                selection?.let { repo.removeSelection(it) }
+                context.stopService(android.content.Intent(context, DagazDownloadService::class.java))
+            }
             android.util.AtomicFile(profile).delete()
             java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("dagaz.connection") }
             if (awake.isHeld) awake.release()
         }
+    }
+
+    private suspend fun verifyOfflineTakeover(
+        api: DagazApi,
+        session: Session,
+        windows: UUID,
+        player: MediaController,
+        starts: AtomicInteger,
+        phone: PlaybackState,
+        metroWifi: Boolean,
+    ) {
+        suspend fun state(): PlaybackState? = try {
+            api.playbackState(session)
+        } catch (error: ClientException) {
+            if (error.failure != Failure.Unavailable) throw error
+            null
+        }
+        val outage = withTimeoutOrNull(if (metroWifi) 45_000 else 12_000) {
+            while (state() != null) delay(500)
+            true
+        }
+        assertTrue("The phone must lose access to the test server", outage == true)
+        val offlinePosition = withContext(Dispatchers.Main) {
+            assertTrue(player.isPlaying)
+            player.currentPosition
+        }
+        delay(700)
+        val advanced = withContext(Dispatchers.Main) {
+            assertTrue(player.isPlaying)
+            player.currentPosition
+        }
+        assertTrue("Downloaded audio must advance offline", advanced >= offlinePosition + 400)
+        assertNull("Takeover must occur during the outage", state())
+        val resumed = withTimeout(if (metroWifi) 90_000 else 20_000) {
+            var current = state()
+            while (current?.ownerDeviceId != windows || current.paused || current.lastReportSequence == 0L) {
+                delay(100)
+                current = state()
+            }
+            current
+        }
+        val reachableAt = android.os.SystemClock.elapsedRealtime()
+        withTimeout(12_000) {
+            while (!DevicePlaybackController.ui.value.connected ||
+                withContext(Dispatchers.Main) { player.isPlaying }) delay(100)
+        }
+        val stopDelay = android.os.SystemClock.elapsedRealtime() - reachableAt
+        val later = withTimeout(5_000) {
+            var current = api.playbackState(session)
+            while (current.lastReportSequence <= resumed.lastReportSequence) {
+                delay(100)
+                current = api.playbackState(session)
+            }
+            current
+        }
+        assertEquals(1, starts.get())
+        assertTrue(resumed.epoch > phone.epoch)
+        assertEquals(windows, later.ownerDeviceId)
+        assertEquals(resumed.epoch, later.epoch)
+        assertEquals(resumed.queue, later.queue)
+        assertNotEquals(phone.queue, later.queue)
+        assertEquals(resumed.playOrder, later.playOrder)
+        assertEquals(resumed.queueIndex, later.queueIndex)
+        assertFalse(later.paused)
+        assertTrue(later.positionMs > resumed.positionMs)
+        android.util.Log.i(
+            "DagazCrossDevice",
+            "metro epoch=${phone.epoch}->${later.epoch} android=$offlinePosition->$advanced " +
+                "windows=${resumed.positionMs}->${later.positionMs} connected=true androidPlaying=false stopDelayMs=$stopDelay"
+        )
     }
 
     @Test fun playsRealServerQualitiesAndOriginalAlias() = runBlocking {
