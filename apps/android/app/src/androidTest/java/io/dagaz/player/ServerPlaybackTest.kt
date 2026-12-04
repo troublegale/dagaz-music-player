@@ -250,6 +250,17 @@ class ServerPlaybackTest {
             "metro epoch=${phone.epoch}->${later.epoch} android=$offlinePosition->$advanced " +
                 "windows=${resumed.positionMs}->${later.positionMs} connected=true androidPlaying=false stopDelayMs=$stopDelay"
         )
+        if (metroWifi) {
+            android.util.Log.i("DagazCrossDevice", "Listening window: Android stopped, Windows continues")
+            delay(20_000)
+            assertFalse(withContext(Dispatchers.Main) { player.isPlaying })
+            assertEquals(1, starts.get())
+            val afterListening = api.playbackState(session)
+            assertEquals(windows, afterListening.ownerDeviceId)
+            assertEquals(later.epoch, afterListening.epoch)
+            assertFalse(afterListening.paused)
+            assertTrue(afterListening.positionMs > later.positionMs)
+        }
     }
 
     @Test fun playsRealServerQualitiesAndOriginalAlias() = runBlocking {
