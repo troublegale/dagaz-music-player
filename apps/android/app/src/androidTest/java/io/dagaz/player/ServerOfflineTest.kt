@@ -341,10 +341,32 @@ class ServerOfflineTest {
         val power=context.getSystemService(PowerManager::class.java);assertTrue(power.isInteractive)
         @Suppress("DEPRECATION") val awake=power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK,"dagaz:offline-test");awake.acquire(120000)
         try {
-            withContext(Dispatchers.IO){assertEquals(2,repo.dao.media().count{it.ready!=null});assertEquals(2,repo.dao.tracks("",offline=true).size)}
+            val qualityLabels = withContext(Dispatchers.IO) {
+                assertEquals(2, repo.dao.media().count { it.ready != null })
+                assertEquals(2, repo.dao.tracks("", offline = true).size)
+                saved.tracks.map { id ->
+                    val track = Wire.json.decodeFromString<Track>(requireNotNull(repo.dao.record("track", id)).payload)
+                    val media = requireNotNull(repo.ready(id))
+                    val (effective, label) = when (track.format) {
+                        AudioFormat.wav -> Quality.low to "Низкое"
+                        AudioFormat.mp3 -> Quality.original to "Оригинал"
+                        else -> error("Unexpected format in offline quality fixture")
+                    }
+                    assertEquals(Quality.low, media.requestedQuality)
+                    assertEquals(effective, media.effectiveQuality)
+                    (track.title ?: track.filename) to label
+                }
+            }
             verifyCovers(repo,saved.covers)
             try{DagazApi(session.baseUrl).checkAccess(session);fail("The USB server tunnel must be disconnected")}catch(error:ClientException){assertEquals(Failure.Unavailable,error.failure)}
             scenario=ActivityScenario.launch(MainActivity::class.java)
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Скачанное").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Скачанное").performClick()
+            for ((title, quality) in qualityLabels) {
+                val row = hasText(title) and hasText(quality, substring = true)
+                compose.waitUntil(10_000) { compose.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNode(row).assertIsDisplayed()
+            }
             val future=withContext(Dispatchers.Main){MediaController.Builder(context,SessionToken(context,ComponentName(context,PlaybackService::class.java))).buildAsync()}
             val controller=future.get(10,TimeUnit.SECONDS);player=controller
             val deleted = args.getString("deleted_track_id")
@@ -370,8 +392,6 @@ class ServerOfflineTest {
                 assertEquals(deleted, withContext(Dispatchers.Main) { controller.currentMediaItem?.mediaId })
                 withContext(Dispatchers.Main) { controller.stop(); controller.clearMediaItems() }
                 val media = withContext(Dispatchers.IO) { requireNotNull(repo.ready(deleted)) }
-                compose.waitUntil(10_000) { compose.onAllNodesWithText("Скачанное").fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithText("Скачанное").performClick()
                 compose.waitUntil(10_000) { compose.onAllNodesWithText("Убрать с устройства").fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithText("Удалён на сервере", substring = true).assertIsDisplayed()
                 compose.onNodeWithText("Убрать с устройства").performClick()

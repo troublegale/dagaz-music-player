@@ -6,6 +6,10 @@ use dagaz_protocol::{JobStatus, MetadataPatch, Patch, Quality, TrackRevision};
 use dagaz_windows::{ClientError, ServerConnection, UploadDraft};
 use uuid::Uuid;
 
+#[cfg(feature = "windows-audio-tests")]
+#[path = "windows_library/audio_quality.rs"]
+mod audio_quality;
+
 struct ClientProcess(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
 
 impl Drop for ClientProcess {

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+windows-audio-tests = ["dagaz-windows/ui"]
+
 [[bin]]
 name = "dagaz"
 path = "src/main.rs"
