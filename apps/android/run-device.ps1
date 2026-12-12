@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
+    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
     [string]$MetroWifiAdb
 )
 $ErrorActionPreference='Stop'
@@ -25,6 +25,7 @@ function Invoke-Tests([string]$Classes,[int]$Count,[hashtable]$Extra=@{}) {
     if($Classes -match '#([A-Za-z0-9_]+)$'){$result | Set-Content -LiteralPath "$fixture/android-$Phase-$($Matches[1])-instrumentation.log"}
     $result | Out-Host
     if(($result -join "`n") -match 'INSTRUMENTATION_STATUS_CODE: -(3|4)\b'){throw 'Android tests were skipped; the existing personal connection was preserved'}
+    if(($result -join "`n") -match 'INSTRUMENTATION_STATUS_CODE: -(1|2)\b'){throw 'Android reported a test failure or crash'}
     if(($result -join "`n") -notmatch "OK \($Count tests?\)"){throw 'Android instrumentation did not pass'}
 }
 function Ensure-DebugApk([string]$Package,[string]$Apk) {
@@ -71,8 +72,10 @@ if($LASTEXITCODE -ne 0){throw 'Rust Android fixture build failed'}
 $previousMediaFlag=$env:DAGAZ_ANDROID_MEDIA
 $previousWindowsExe=$env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE
 $previousMetroFlag=$env:DAGAZ_ANDROID_METRO
+$previousDownloadFlag=$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY
 try {
-    if($Phase -in @('ServerPlayback','ServerOffline','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -in @('ServerPlayback','ServerOffline','DownloadRecovery','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -eq 'DownloadRecovery'){$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY='1'}else{Remove-Item Env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY -ErrorAction SilentlyContinue}
     if($Phase -eq 'Metro'){
         $env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}
     }elseif($Phase -eq 'StreamRecovery'){
@@ -93,6 +96,7 @@ try {
     $env:DAGAZ_ANDROID_MEDIA=$previousMediaFlag
     $env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE=$previousWindowsExe
     $env:DAGAZ_ANDROID_METRO=$previousMetroFlag
+    $env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY=$previousDownloadFlag
 }
 $timer=[Diagnostics.Stopwatch]::StartNew()
 while(!(Test-Path -LiteralPath $ready)) {
@@ -114,7 +118,25 @@ try {
         Invoke-Adb reverse "tcp:$port" "tcp:$port"
     }
     $linked=$true
-    if($Phase -eq 'ServerOffline'){
+    if($Phase -eq 'DownloadRecovery'){
+        $extra=@{server_url=$settings.url;fixture_nonce=[guid]::NewGuid().ToString()}
+        $setup=$extra.Clone()
+        $setup.pairing_code=$settings.code
+        $setup.playlist_id=$settings.playlist_id
+        $setup.track_id=$settings.track_id
+        $setup.alias_track_id=$settings.alias_track_id
+        $setup.prefix_bytes=[string]$settings.prefix_bytes
+        Invoke-Tests 'io.dagaz.player.ServerOfflineTest#interruptPlaylistDownload' 1 $setup
+        Invoke-Adb reverse --remove "tcp:$port"
+        $linked=$false
+        Invoke-Adb shell am force-stop io.dagaz.player
+        Invoke-Tests 'io.dagaz.player.ServerOfflineTest#inspectInterruptedDownloadOffline' 1 $extra
+        Invoke-Adb shell am force-stop io.dagaz.player
+        Invoke-Adb reverse "tcp:$port" "tcp:$port"
+        $linked=$true
+        Set-Content -LiteralPath (Join-Path $fixture android-download.resume) -Value 'resume'
+        Invoke-Tests 'io.dagaz.player.ServerOfflineTest#resumeInterruptedDownload' 1 $extra
+    }elseif($Phase -eq 'ServerOffline'){
         $nonce=[guid]::NewGuid().ToString()
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#downloadFixture' 1 @{server_url=$settings.url;pairing_code=$settings.code;album_id=$settings.album_id;playlist_id=$settings.playlist_id;fixture_nonce=$nonce}
         Invoke-Adb reverse --remove "tcp:$port"

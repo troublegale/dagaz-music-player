@@ -80,7 +80,7 @@ impl TestServer {
             worker_stop: None,
             _directory: directory,
         };
-        server.start_http().await;
+        server.start_http(std::convert::identity).await;
         let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
         let response = server
             .http
@@ -97,11 +97,11 @@ impl TestServer {
         server.token = response.json::<PairResponse>().await.unwrap().token;
         server
     }
-    async fn start_http(&mut self) {
+    async fn start_http(&mut self, wrap: impl FnOnce(axum::Router) -> axum::Router) {
         let state = open_state(self.config.clone(), self.db.clone(), self.s3.clone())
             .await
             .unwrap();
-        let app = router(state.clone());
+        let app = wrap(router(state.clone()));
         let (worker_stop, worker_shutdown) = tokio::sync::watch::channel(false);
         self.worker_stop = Some(worker_stop);
         self.worker = Some(tokio::spawn(run_jobs(state, worker_shutdown)));
@@ -159,10 +159,13 @@ impl TestServer {
         self.worker_stop.take();
     }
     pub async fn restart(&mut self) {
+        self.restart_with_router(std::convert::identity).await;
+    }
+    pub async fn restart_with_router(&mut self, wrap: impl FnOnce(axum::Router) -> axum::Router) {
         self.stop_http().await;
         self.db.close().await;
         self.db = open_database(&self.config).await.unwrap();
-        self.start_http().await;
+        self.start_http(wrap).await;
     }
     pub async fn finish(mut self) {
         self.stop_http().await;

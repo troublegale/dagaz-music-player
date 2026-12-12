@@ -1,5 +1,7 @@
 mod common;
 use common::TestServer;
+#[path = "android_pairing/download.rs"]
+mod download;
 
 #[cfg(windows)]
 #[path = "android_pairing/metro.rs"]
@@ -48,6 +50,11 @@ async fn android_pairing_fixture() {
     assert!(directory.starts_with(workspace.join(".superpowers")));
     let ready = directory.join("android-fixture.json");
     let finished = directory.join("android-fixture.finished");
+    let resume_file = directory.join("android-download.resume");
+    let download_recovery = std::env::var_os("DAGAZ_ANDROID_DOWNLOAD_RECOVERY").is_some();
+    if download_recovery && resume_file.exists() {
+        std::fs::remove_file(&resume_file).unwrap();
+    }
     if ready.exists() {
         std::fs::remove_file(&ready).unwrap();
     }
@@ -167,6 +174,16 @@ async fn android_pairing_fixture() {
         assert_eq!(response.status(), 200);
         settings["playlist_id"] = serde_json::json!(playlist.id);
     }
+    let download = if download_recovery {
+        let track = serde_json::from_value(settings["track_id"].clone()).unwrap();
+        let probe = download::DownloadProbe::new(track, resume_file.clone());
+        server.restart_with_router(|app| probe.wrap(app)).await;
+        settings["url"] = serde_json::json!(server.url);
+        settings["prefix_bytes"] = serde_json::json!(download::PREFIX_BYTES);
+        Some(probe)
+    } else {
+        None
+    };
     let result = {
         #[cfg(windows)]
         let metro = if metro_mode.is_some() {
@@ -230,5 +247,11 @@ async fn android_pairing_fixture() {
     drop(peer);
     server.finish().await;
     std::fs::remove_file(&ready).unwrap();
+    if download_recovery && resume_file.exists() {
+        std::fs::remove_file(&resume_file).unwrap();
+    }
     assert_eq!(result.expect("Android fixture failed").trim(), "ok");
+    if let Some(probe) = download {
+        probe.assert_resumed();
+    }
 }

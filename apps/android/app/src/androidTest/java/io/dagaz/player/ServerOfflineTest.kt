@@ -1,3 +1,4 @@
+@file:kotlinx.serialization.UseSerializers(io.dagaz.player.api.UuidSerializer::class)
 package io.dagaz.player
 
 import android.content.ComponentName
@@ -25,12 +26,141 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 @Serializable private data class OfflineMarker(val device:String,val baseUrl:String,val selections:List<String>,val tracks:List<String>,val process:Int,val covers:List<String>)
+@Serializable private data class InterruptedPlaylist(
+    val device: UUID, val process: Int, val selection: String, val partial: UUID, val ready: UUID, val bytes: Long,
+)
 @UnstableApi
 @RunWith(AndroidJUnit4::class)
 class ServerOfflineTest {
     private val context get()=ApplicationProvider.getApplicationContext<Context>()
     private val args get()=InstrumentationRegistry.getArguments()
     private fun marker():File {val nonce=UUID.fromString(args.getString("fixture_nonce"));return File(context.noBackupFilesDir,"offline-fixture-$nonce.json")}
+    @Test fun interruptPlaylistDownload(): Unit = runBlocking {
+        val address = args.getString("server_url")
+        val code = args.getString("pairing_code")
+        val playlist = args.getString("playlist_id")
+        val partialTrack = args.getString("track_id")
+        val readyTrack = args.getString("alias_track_id")
+        val prefix = args.getString("prefix_bytes")
+        assumeNotNull(address, code, playlist, partialTrack, readyTrack, prefix)
+        requireEmptyConnectionFixture(File(context.noBackupFilesDir,"connection.json"))
+        val api = DagazApi(address!!)
+        val paired = api.pair(code!!, "Poco interrupted playlist")
+        val session = Session(api.baseUrl, paired.deviceId, paired.token)
+        Credentials(context).save(session)
+        val repo = DownloadRepository.get(context, session)
+        var activity: ActivityScenario<MainActivity>? = null
+        var passed = false
+        try {
+            activity = ActivityScenario.launch(MainActivity::class.java)
+            val selection = repo.enqueue(SelectionKind.playlist, UUID.fromString(playlist), Quality.original, "Метро")
+            val expectedBytes = prefix!!.toLong()
+            val ready = withTimeoutOrNull(25_000) {
+                while (!withContext(Dispatchers.IO) {
+                    val candidate = repo.candidate(partialTrack!!)
+                    repo.ready(readyTrack!!) != null && candidate != null &&
+                        repo.cache.getCachedBytes(candidate.cacheKey, 0, candidate.byteLength) == expectedBytes
+                }) delay(100)
+                true
+            }
+            assertTrue("A completed MP3 and the interrupted WAV prefix must coexist", ready == true)
+            assertNull(withContext(Dispatchers.IO) { repo.ready(partialTrack!!) })
+            marker().writeText(Wire.json.encodeToString(InterruptedPlaylist.serializer(), InterruptedPlaylist(
+                session.deviceId, android.os.Process.myPid(), selection, UUID.fromString(partialTrack),
+                UUID.fromString(readyTrack), expectedBytes,
+            )))
+            passed = true
+        } finally {
+            if (!passed) cleanup(repo, withContext(Dispatchers.IO) { repo.dao.selections().map { it.id } })
+            activity?.close()
+        }
+    }
+
+    @Test fun inspectInterruptedDownloadOffline(): Unit = runBlocking {
+        val (saved, repo) = interruptedFixture()
+        var activity: ActivityScenario<MainActivity>? = null
+        var player: MediaController? = null
+        var passed = false
+        try {
+            val api = DagazApi(repo.session.baseUrl)
+            try {
+                api.checkAccess(repo.session)
+                fail("The test server must be unreachable after process restart")
+            } catch (error: ClientException) {
+                assertEquals(Failure.Unavailable, error.failure)
+            }
+            val item = withContext(Dispatchers.IO) {
+                val partial = requireNotNull(repo.candidate(saved.partial.toString()))
+                assertEquals(saved.bytes, repo.cache.getCachedBytes(partial.cacheKey, 0, partial.byteLength))
+                assertNull(repo.ready(saved.partial.toString()))
+                val ready = requireNotNull(repo.ready(saved.ready.toString()))
+                assertTrue(repo.cache.isCached(ready.cacheKey, 0, ready.byteLength))
+                val row = requireNotNull(repo.dao.record("track", saved.ready.toString()))
+                queueItem(Wire.json.decodeFromString<Track>(row.payload), Quality.original, repo.session.baseUrl)
+            }
+            activity = ActivityScenario.launch(MainActivity::class.java)
+            val controller = withContext(Dispatchers.Main) {
+                MediaController.Builder(context, SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync()
+            }.get(10, TimeUnit.SECONDS)
+            player = controller
+            withContext(Dispatchers.Main) {
+                controller.setMediaItem(item)
+                controller.prepare()
+                controller.play()
+            }
+            withTimeout(12_000) {
+                while (!withContext(Dispatchers.Main) {
+                    assertNull(controller.playerError)
+                    controller.isPlaying && controller.currentPosition >= 300
+                }) delay(50)
+            }
+            passed = true
+        } finally {
+            withContext(Dispatchers.Main) { player?.let { it.clearMediaItems(); it.release() } }
+            activity?.close()
+            context.stopService(android.content.Intent(context, PlaybackService::class.java))
+            if (!passed) {
+                cleanup(repo, listOf(saved.selection))
+                marker().delete()
+            }
+        }
+    }
+
+    @Test fun resumeInterruptedDownload(): Unit = runBlocking {
+        val (saved, repo) = interruptedFixture()
+        val activity = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            withTimeout(35_000) {
+                while (withContext(Dispatchers.IO) { repo.ready(saved.partial.toString()) } == null) delay(100)
+            }
+            withContext(Dispatchers.IO) {
+                val downloaded = requireNotNull(repo.ready(saved.partial.toString()))
+                assertTrue(repo.cache.isCached(downloaded.cacheKey, 0, downloaded.byteLength))
+                assertNotNull(repo.ready(saved.ready.toString()))
+                assertEquals(
+                    listOf(saved.partial, saved.ready, saved.partial).map(UUID::toString),
+                    repo.dao.pins(saved.selection).map { it.track },
+                )
+            }
+        } finally {
+            try {
+                cleanup(repo, listOf(saved.selection))
+                marker().delete()
+            } finally {
+                activity.close()
+            }
+        }
+    }
+
+    private fun interruptedFixture(): Pair<InterruptedPlaylist, DownloadRepository> {
+        val saved = Wire.json.decodeFromString<InterruptedPlaylist>(marker().readText())
+        val session = requireNotNull(Credentials(context).load())
+        assertEquals(saved.device, session.deviceId)
+        assertEquals(args.getString("server_url"), session.baseUrl.trimEnd('/'))
+        assertNotEquals("Reopening must use a fresh process", saved.process, android.os.Process.myPid())
+        return saved to DownloadRepository.get(context, session)
+    }
+
     @Test fun downloadFixture()=runBlocking {
         val address=args.getString("server_url");val code=args.getString("pairing_code");val album=args.getString("album_id");val playlist=args.getString("playlist_id");assumeNotNull(address,code,album,playlist)
         requireEmptyConnectionFixture(File(context.noBackupFilesDir,"connection.json"));assertFalse(marker().exists())
@@ -97,7 +227,15 @@ class ServerOfflineTest {
     private suspend fun cleanup(repo:DownloadRepository,selections:List<String>) {
         withContext(Dispatchers.IO){androidx.work.WorkManager.getInstance(context).cancelUniqueWork("downloads-${repo.scope}").result.get(10,TimeUnit.SECONDS)}
         selections.forEach{repo.removeSelection(it)}
-        context.stopService(android.content.Intent(context,DagazDownloadService::class.java))
+        val origin = repo.session.baseUrl.trimEnd('/') + "/api/v1/"
+        withTimeout(10_000) {
+            while (withContext(Dispatchers.Main) {
+                repo.downloads().downloadIndex.getDownloads().use { rows ->
+                    generateSequence { if (rows.moveToNext()) rows.download else null }
+                        .any { it.request.id.startsWith(origin) }
+                }
+            }) delay(50)
+        }
         if(Credentials(context).load()?.deviceId==repo.session.deviceId){android.util.AtomicFile(File(context.noBackupFilesDir,"connection.json")).delete();java.security.KeyStore.getInstance("AndroidKeyStore").apply{load(null);deleteEntry("dagaz.connection")}}
     }
     private suspend fun verifyCovers(repo:DownloadRepository,ids:List<String>)=withContext(Dispatchers.IO){for(id in ids){
