@@ -6,6 +6,15 @@ use dagaz_protocol::{JobStatus, MetadataPatch, Patch, Quality, TrackRevision};
 use dagaz_windows::{ClientError, ServerConnection, UploadDraft};
 use uuid::Uuid;
 
+struct ClientProcess(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
+
+impl Drop for ClientProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test]
 async fn windows_playback_transport_follows_server_handoff() {
     use dagaz_protocol::{
@@ -182,17 +191,9 @@ async fn windows_playback_transport_follows_server_handoff() {
 async fn windows_native_handoff_between_profiles() {
     use dagaz_protocol::{PlaybackAction, PlaybackCommand, PlaybackState, QueueUpdate, Repeat};
     use std::{
-        process::{Child, Command, Stdio},
+        process::{Command, Stdio},
         time::Duration,
     };
-
-    struct ClientProcess(Child, #[allow(dead_code)] tempfile::TempDir);
-    impl Drop for ClientProcess {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     async fn wait_until(
         connection: &ServerConnection,
@@ -313,6 +314,16 @@ async fn windows_native_handoff_between_profiles() {
 
 #[tokio::test]
 async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
+    check_saved_playlist_after_deletion(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DAGAZ_WINDOWS_TEST_EXE and a click in the isolated Windows client"]
+async fn windows_native_offline_button_removes_only_selected_copy() {
+    check_saved_playlist_after_deletion(true).await;
+}
+
+async fn check_saved_playlist_after_deletion(check_window: bool) {
     use dagaz_protocol::{ManifestCreate, SelectionKind};
     use dagaz_windows::downloads::{DownloadMode, OfflineStore};
     use tokio_util::sync::CancellationToken;
@@ -332,8 +343,9 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
         .await
         .unwrap();
     let profile = tempfile::tempdir().unwrap();
+    let app_profile = profile.path().join("Dagaz");
     let origin = connection.base_url().as_str().to_owned();
-    let store = OfflineStore::open(profile.path(), &origin).await.unwrap();
+    let store = OfflineStore::open(&app_profile, &origin).await.unwrap();
     store.sync(&connection).await.unwrap();
     let one = Uuid::new_v4();
     let two = Uuid::new_v4();
@@ -364,7 +376,7 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
             .is_err()
     );
     drop(store);
-    let store = OfflineStore::open(profile.path(), &origin).await.unwrap();
+    let store = OfflineStore::open(&app_profile, &origin).await.unwrap();
     assert_eq!(store.pending().await.unwrap().unwrap().0, one);
     assert!(store.partial_tracks().await.contains(&track.id));
     for (selection, kind, id, quality) in [
@@ -512,9 +524,50 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
         .unwrap();
     assert!(store.selection_tracks(two).await.unwrap().is_empty());
     assert!(store.ready(updated.id).await.unwrap().is_some());
+
+    let mp3 = common::audio::import(&server, "profiles/low.mp3").await;
+    let playlist = connection
+        .create_playlist("Плейлист офлайн".into(), Uuid::new_v4())
+        .await
+        .unwrap();
+    let playlist = connection
+        .replace_playlist(&playlist, vec![mp3.id, mp3.id], Uuid::new_v4())
+        .await
+        .unwrap();
+    let saved = Uuid::new_v4();
+    store
+        .download(
+            &connection,
+            saved,
+            &playlist.name,
+            ManifestCreate {
+                kind: SelectionKind::Playlist,
+                id: playlist.id,
+                quality: Quality::Original,
+            },
+            DownloadMode::Save,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let kept_media = store.ready(mp3.id).await.unwrap().unwrap();
+    let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+    let other = ServerConnection::pair(server.url.parse().unwrap(), &code, "Playlist editor")
+        .await
+        .unwrap();
+    other
+        .delete_playlist(&playlist, Uuid::new_v4())
+        .await
+        .unwrap();
+    store.sync(&connection).await.unwrap();
+    assert!(matches!(
+        connection.playlist(playlist.id).await,
+        Err(ClientError::MediaGone)
+    ));
+    assert_eq!(connection.track(mp3.id).await.unwrap().id, mp3.id);
     drop(store);
     server.finish().await;
-    let reopened = OfflineStore::open(profile.path(), &origin).await.unwrap();
+    let reopened = OfflineStore::open(&app_profile, &origin).await.unwrap();
     let results = reopened.search("НОЧНОЙ").await.unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].deleted);
@@ -527,9 +580,53 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
             .unwrap()
             .is_empty()
     );
-    reopened.remove_detached_track(updated.id).await.unwrap();
+    let saved_members = || async {
+        reopened
+            .selection_tracks(saved)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(saved_members().await, vec![mp3.id, mp3.id]);
+    let window = if check_window {
+        connection.save(&app_profile).unwrap();
+        let exe = std::env::var_os("DAGAZ_WINDOWS_TEST_EXE").expect("set the Windows client path");
+        let mut window = ClientProcess(
+            std::process::Command::new(exe)
+                .env("LOCALAPPDATA", profile.path())
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+            profile,
+        );
+        println!("Isolated offline window ready for checking the row «Ночной маршрут»");
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            while results[0].media.path.exists() {
+                assert!(
+                    window.0.try_wait().unwrap().is_none(),
+                    "Windows client exited"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("The test download was not removed in the Windows window");
+        Some(window)
+    } else {
+        reopened.remove_detached_track(updated.id).await.unwrap();
+        None
+    };
     assert!(reopened.ready(updated.id).await.unwrap().is_none());
     assert!(!results[0].media.path.exists());
+    assert_eq!(saved_members().await, vec![mp3.id, mp3.id]);
+    assert_eq!(
+        reopened.ready(mp3.id).await.unwrap().unwrap().path,
+        kept_media.path
+    );
+    drop(reopened);
+    drop(window);
 }
 
 #[tokio::test]

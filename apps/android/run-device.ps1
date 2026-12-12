@@ -28,6 +28,15 @@ function Invoke-Tests([string]$Classes,[int]$Count,[hashtable]$Extra=@{}) {
     if(($result -join "`n") -match 'INSTRUMENTATION_STATUS_CODE: -(1|2)\b'){throw 'Android reported a test failure or crash'}
     if(($result -join "`n") -notmatch "OK \($Count tests?\)"){throw 'Android instrumentation did not pass'}
 }
+function Invoke-RetentionMutation([string]$Command) {
+    $mutation=Join-Path $fixture android-retention.apply
+    Set-Content -LiteralPath $mutation -Value $Command
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while(([string](Get-Content -LiteralPath $mutation -Raw)).Trim() -ne 'done'){
+        if($process.HasExited -or $timer.Elapsed.TotalSeconds -gt 20){throw "Test fixture could not complete $Command"}
+        Start-Sleep -Milliseconds 200
+    }
+}
 function Ensure-DebugApk([string]$Package,[string]$Apk) {
     $installed=& $adb shell pm path $Package
     if($LASTEXITCODE -eq 0 -and @($installed).Count -eq 1 -and $installed -match '^package:(/[^\s]+\.apk)$'){
@@ -145,15 +154,12 @@ try {
         $extra=@{server_url=$settings.url;fixture_nonce=$nonce}
         if($Phase -eq 'LibraryRetention'){
             Invoke-Adb shell am force-stop io.dagaz.player
-            $mutation=Join-Path $fixture android-retention.apply
-            Set-Content -LiteralPath $mutation -Value 'apply'
-            $timer=[Diagnostics.Stopwatch]::StartNew()
-            while(([string](Get-Content -LiteralPath $mutation -Raw)).Trim() -ne 'done'){
-                if($process.HasExited -or $timer.Elapsed.TotalSeconds -gt 20){throw 'Could not expire the test snapshots and delete the test track'}
-                Start-Sleep -Milliseconds 200
-            }
+            Invoke-RetentionMutation 'delete-track'
             $extra.deleted_track_id=$settings.track_id
             Invoke-Tests 'io.dagaz.player.ServerOfflineTest#refreshExpiredLibraryAndPlaylist' 1 $extra
+            Invoke-Adb shell am force-stop io.dagaz.player
+            Invoke-RetentionMutation 'delete-playlist'
+            Invoke-Tests 'io.dagaz.player.ServerOfflineTest#syncDeletedPlaylist' 1 $extra
             Invoke-Adb shell am force-stop io.dagaz.player
         }
         Invoke-Adb reverse --remove "tcp:$port"

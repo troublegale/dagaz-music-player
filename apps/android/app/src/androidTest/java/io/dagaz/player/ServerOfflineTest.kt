@@ -290,6 +290,47 @@ class ServerOfflineTest {
         }
     }
 
+    @Test fun syncDeletedPlaylist(): Unit = runBlocking {
+        val deletedTrack = args.getString("deleted_track_id")
+        assumeNotNull(deletedTrack, args.getString("fixture_nonce"), args.getString("server_url"))
+        val file = marker()
+        val saved = Wire.json.decodeFromString<OfflineMarker>(file.readText())
+        val session = requireNotNull(Credentials(context).load())
+        assertEquals(saved.device, session.deviceId.toString())
+        assertEquals(args.getString("server_url"), session.baseUrl.trimEnd('/'))
+        val repo = DownloadRepository.get(context, session)
+        val id = saved.selections[1]
+        val remaining = saved.tracks.single { it != deletedTrack }
+        var passed = false
+        try {
+            val (selection, copies) = withContext(Dispatchers.IO) {
+                val selection = requireNotNull(repo.dao.selection(id))
+                assertTrue(repo.dao.localGroups("playlist").any { it.id == selection.target })
+                selection to saved.tracks.associateWith { requireNotNull(repo.ready(it)) }
+            }
+            CatalogSync(context, repo.db, session).refresh()
+            repo.cleanup()
+            withContext(Dispatchers.IO) {
+                assertTrue(requireNotNull(repo.dao.record("playlist", selection.target)).deleted)
+                assertFalse(repo.dao.localGroups("playlist").any { it.id == selection.target })
+                assertTrue(repo.dao.playlistTracks(selection.target, "").isEmpty())
+                assertEquals(selection, repo.dao.selection(id))
+                assertEquals(listOf(remaining), repo.dao.pins(id).map { it.track })
+                assertFalse(requireNotNull(repo.dao.record("track", remaining)).deleted)
+                for ((track, media) in copies) {
+                    assertEquals(media, repo.ready(track))
+                    assertTrue(repo.cache.isCached(media.cacheKey, 0, media.byteLength))
+                }
+            }
+            passed = true
+        } finally {
+            if (!passed) {
+                cleanup(repo, saved.selections)
+                file.delete()
+            }
+        }
+    }
+
     @Test fun coldStartWithoutServer()=runBlocking {
         val file=marker();assertTrue("Run the download phase first",file.exists())
         val saved=Wire.json.decodeFromString<OfflineMarker>(file.readText())
@@ -337,9 +378,18 @@ class ServerOfflineTest {
                 withTimeout(10_000) {
                     while (repo.cache.getCachedBytes(media.cacheKey, 0, media.byteLength) != 0L) delay(50)
                 }
-                withContext(Dispatchers.IO) {
+                val remaining = saved.tracks.single { it != deleted }
+                val selection = withContext(Dispatchers.IO) {
                     assertNull(repo.ready(deleted))
-                    assertNotNull(repo.ready(saved.tracks.single { it != deleted }))
+                    assertNotNull(repo.ready(remaining))
+                    requireNotNull(repo.dao.selection(saved.selections[1]))
+                }
+                compose.onNodeWithText(selection.label).performClick()
+                withTimeout(10_000) {
+                    while (!withContext(Dispatchers.Main) {
+                        assertNull(controller.playerError)
+                        controller.currentMediaItem?.mediaId == remaining && controller.isPlaying && controller.currentPosition >= 300
+                    }) delay(50)
                 }
             }
         }finally{

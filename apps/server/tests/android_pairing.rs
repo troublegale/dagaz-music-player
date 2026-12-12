@@ -70,6 +70,38 @@ async fn expire_library_and_delete_track(
     Ok(())
 }
 
+async fn delete_fixture_playlist(
+    server: &TestServer,
+    playlist: uuid::Uuid,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let url = format!("{}/api/v1/playlists/{playlist}", server.url);
+    let current: dagaz_protocol::Playlist = server
+        .http
+        .get(&url)
+        .bearer_auth(&server.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let response = server
+        .http
+        .delete(url)
+        .bearer_auth(&server.token)
+        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+        .json(&dagaz_protocol::RevisionRequest {
+            expected_revision: current.revision,
+        })
+        .send()
+        .await?
+        .error_for_status()?;
+    if response.status() != 204 {
+        return Err("Fixture playlist deletion must return HTTP 204".into());
+    }
+    println!("Retention fixture deleted the playlist through a second client");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "live Android fixture; driven by apps/android/run-device.ps1 -Phase RealServer"]
 async fn android_pairing_fixture() {
@@ -264,16 +296,26 @@ async fn android_pairing_fixture() {
                 if finished.exists() {
                     break std::fs::read_to_string(&finished).unwrap();
                 }
-                if retention
-                    && std::fs::read_to_string(&retention_file)
-                        .is_ok_and(|value| value.trim() == "apply")
-                {
-                    let track = serde_json::from_value(settings["track_id"].clone()).unwrap();
-                    if let Err(error) = expire_library_and_delete_track(&server, track).await {
-                        eprintln!("Retention fixture mutation failed: {error}");
-                        break "retention fixture mutation failed".to_owned();
+                if retention && let Ok(command) = std::fs::read_to_string(&retention_file) {
+                    let result = match command.trim() {
+                        "delete-track" => {
+                            let id = serde_json::from_value(settings["track_id"].clone()).unwrap();
+                            Some(expire_library_and_delete_track(&server, id).await)
+                        }
+                        "delete-playlist" => {
+                            let id =
+                                serde_json::from_value(settings["playlist_id"].clone()).unwrap();
+                            Some(delete_fixture_playlist(&server, id).await)
+                        }
+                        _ => None,
+                    };
+                    if let Some(result) = result {
+                        if let Err(error) = result {
+                            eprintln!("Retention fixture mutation failed: {error}");
+                            break "retention fixture mutation failed".to_owned();
+                        }
+                        std::fs::write(&retention_file, "done").unwrap();
                     }
-                    std::fs::write(&retention_file, "done").unwrap();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
