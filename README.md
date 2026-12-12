@@ -8,6 +8,7 @@
 - [Проектирование](docs/superpowers/specs/2026-11-18-dagaz-music-player-design.md)
 - [План реализации](docs/superpowers/plans/2026-11-18-dagaz-music-player-plan.md)
 - [Разработка и текущий статус](docs/development.md)
+- [Макеты и логотип](docs/ui/layout.md)
 
 Проверки из корня репозитория:
 
