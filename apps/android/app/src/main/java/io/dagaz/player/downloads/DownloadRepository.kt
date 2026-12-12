@@ -134,8 +134,19 @@ class DownloadRepository private constructor(private val context:Context,initial
     suspend fun removeSelection(id:String)=withContext(Dispatchers.IO){lock.withLock {
         val tracks=dao.selectionTracks(id)
         db.runInTransaction{dao.deletePins(id);dao.deletePendingPins(id);dao.deleteSelection(id)}
-        for(track in tracks)if(dao.pinCount(track)==0){val row=dao.media(track);dao.deleteMedia(track);listOfNotNull(row?.ready,row?.candidate).map(::decode).map{it.cacheKey}.distinct().forEach{StreamCache.unmarkExplicit(context,it);removeTransfer(it)}}
+        for(track in tracks)if(dao.pinCount(track)==0)removeStoredMedia(track)
     }}
+    suspend fun removeDetachedTrack(track:String)=withContext(Dispatchers.IO){lock.withLock {
+        if(dao.pinCount(track)==0&&dao.media(track)?.ready!=null)removeStoredMedia(track)
+    }}
+    private suspend fun removeStoredMedia(track:String) {
+        val row=dao.media(track)?:return
+        dao.deleteMedia(track)
+        listOfNotNull(row.ready,row.candidate).map(::decode).map{it.cacheKey}.distinct().forEach {
+            StreamCache.unmarkExplicit(context,it)
+            removeTransfer(it)
+        }
+    }
     suspend fun refresh(id:String,quality:Quality?=null)=withContext(Dispatchers.IO){lock.withLock {
         val old=dao.selection(id)?:return@withLock
         // A fresh selection keeps the old pins until the replacement snapshot has been acquired.
@@ -143,7 +154,10 @@ class DownloadRepository private constructor(private val context:Context,initial
         schedule()
     }}
     private suspend fun collectUnused() {
-        for(row in dao.media())if(dao.pinCount(row.track)==0){row.ready?.let(::decode)?.let{StreamCache.unmarkExplicit(context,it.cacheKey)};dao.deleteMedia(row.track)}
+        for(row in dao.media())if(dao.pinCount(row.track)==0) {
+            if(row.ready==null)dao.deleteMedia(row.track)
+            else if(row.candidate!=null||row.error!=null)dao.media(row.copy(candidate=null,candidateGeneration=null,error=null))
+        }
         val keep=dao.media().flatMap{listOfNotNull(it.ready,it.candidate)}.map{decode(it).cacheKey}.toSet()
         withContext(Dispatchers.Main.immediate){val unused=mutableListOf<String>();downloads().downloadIndex.getDownloads().use{cursor->while(cursor.moveToNext()){val key=cursor.download.request.id;if(key.startsWith(session.baseUrl.trimEnd('/')+"/api/v1/")&&key !in keep)unused.add(key)}};unused.forEach{downloads().removeDownload(it)}}
     }

@@ -36,10 +36,14 @@ class LibraryViewModel(app:Application):AndroidViewModel(app) {
                 editor = LibraryEditor(getApplication(), connection)
                 val repo=withContext(Dispatchers.IO){DownloadRepository.get(getApplication(),connection)};repository=repo
                 repo.reconcile()
-                launch {combine(repo.dao.watchSelections(),repo.dao.watchMedia(),repo.dao.watchSync()){selections,media,sync->
+                launch {combine(repo.dao.watchSelections(),repo.dao.watchMedia(),repo.dao.watchSync(),repo.dao.watchPinnedTracks()){selections,media,sync,pins->
+                    val pinned=pins.toSet()
                     DownloadsState(media.mapNotNull{row->val record=repo.dao.record("track",row.track)?:return@mapNotNull null
                         val track=Wire.json.decodeFromString<Track>(record.payload);val ready=row.ready?.let{Wire.json.decodeFromString<MediaDescriptor>(it)}
-                        DownloadRow(track,ready,row.candidate!=null,record.deleted,row.error,ready!=null&&(ready.revision!=track.revision||row.readyGeneration!=sync?.generation))},selections)
+                        DownloadRow(track,ready,row.candidate!=null,record.deleted,row.error,
+                            outdated=ready!=null&&(ready.revision!=track.revision||row.readyGeneration!=sync?.generation),
+                            detached=ready!=null&&row.track !in pinned)
+                    },selections)
                 }.flowOn(Dispatchers.IO).collect{stored.value=it}}
                 if(withContext(Dispatchers.IO){repo.dao.selections().any{!it.complete}||repo.dao.media().any{it.candidate!=null}})repo.schedule()
                 load(false);sync()
@@ -102,6 +106,7 @@ class LibraryViewModel(app:Application):AndroidViewModel(app) {
     fun downloadPlaylist(playlist:Playlist)=download(SelectionKind.playlist,playlist.id,playlist.name)
     private fun download(kind:SelectionKind,id:UUID,label:String){viewModelScope.launch{try{repository?.enqueue(kind,id,state.value.downloadQuality,label)}catch(error:ClientException){mutable.update{it.copy(error=error.failure.label)}}}}
     fun removeDownload(id:String){viewModelScope.launch{repository?.removeSelection(id)}}
+    fun removeDetachedDownload(id:UUID){viewModelScope.launch{repository?.removeDetachedTrack(id.toString())}}
     fun refreshDownload(id:String,quality:Quality?=null){viewModelScope.launch{repository?.refresh(id,quality)}}
     fun playSelection(id:String){preparing?.cancel();preparing=viewModelScope.launch{
         val items=withContext(Dispatchers.IO){val repo=repository?:return@withContext emptyList();repo.dao.pins(id).mapNotNull{pin->val media=repo.ready(pin.track)?:return@mapNotNull null;val track=repo.dao.record("track",pin.track)?.let{Wire.json.decodeFromString<Track>(it.payload)};playbackItem(media,track?.title?:track?.filename?:"Трек",track?.artist.orEmpty())}}

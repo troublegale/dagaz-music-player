@@ -296,7 +296,21 @@ impl Dagaz {
             }))
     }
 
-    fn remove_saved(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn remove_detached_button(
+        &self,
+        id: Uuid,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        self.browser.offline.rows.get(&id)?.detached.then(|| {
+            Button::new(("remove-offline-track", index))
+                .label("Убрать с устройства")
+                .disabled(self.browser.offline.task.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_saved(id, true, cx)))
+        })
+    }
+
+    fn remove_saved(&mut self, id: Uuid, detached_track: bool, cx: &mut Context<Self>) {
         let Some(store) = self.browser.offline.store.clone() else {
             return;
         };
@@ -304,9 +318,13 @@ impl Dagaz {
             .connection
             .as_ref()
             .map(|connection| connection.device_id());
-        let task = self
-            .runtime
-            .spawn(async move { store.remove_selection(id).await });
+        let task = self.runtime.spawn(async move {
+            if detached_track {
+                store.remove_detached_track(id).await
+            } else {
+                store.remove_selection(id).await
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or(Err(ClientError::Storage));
             let _ = this.update(cx, |this, cx| {
@@ -319,7 +337,7 @@ impl Dagaz {
                     return;
                 }
                 this.browser.offline.message = result.err().map_or_else(
-                    || "Скачанная подборка удалена с устройства.".into(),
+                    || "Скачанное удалено с устройства.".into(),
                     |error| error.to_string(),
                 );
                 this.load_saved(None, cx);
@@ -441,7 +459,9 @@ impl Dagaz {
                     Button::new(("remove-offline", index))
                         .label("Убрать с устройства")
                         .disabled(service.task.is_some())
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_saved(id, cx))),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.remove_saved(id, false, cx)),
+                        ),
                 ),
             );
         }

@@ -35,6 +35,41 @@ fn fixture_tone(server: &TestServer, path: &std::path::Path, filter: &str, codec
     );
 }
 
+async fn expire_library_and_delete_track(
+    server: &TestServer,
+    track: uuid::Uuid,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let response = server
+        .http
+        .delete(format!("{}/api/v1/tracks/{track}", server.url))
+        .bearer_auth(&server.token)
+        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+        .json(&dagaz_protocol::RevisionRequest {
+            expected_revision: 1,
+        })
+        .send()
+        .await?
+        .error_for_status()?;
+    if response.status() != 204 {
+        return Err("Fixture track deletion must return HTTP 204".into());
+    }
+    let mut tx = server.db.begin().await?;
+    let expired = sqlx::query("UPDATE download_manifests SET expires_at=0")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if expired < 2 {
+        return Err("Expected completed album and playlist manifests".into());
+    }
+    sqlx::query("UPDATE server_meta SET value=CAST((SELECT MAX(sequence) FROM changes) AS TEXT) WHERE key='sync_floor'")
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    println!(
+        "Retention fixture deleted the track through a second client and expired the prepared manifests and sync cursor"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "live Android fixture; driven by apps/android/run-device.ps1 -Phase RealServer"]
 async fn android_pairing_fixture() {
@@ -51,7 +86,12 @@ async fn android_pairing_fixture() {
     let ready = directory.join("android-fixture.json");
     let finished = directory.join("android-fixture.finished");
     let resume_file = directory.join("android-download.resume");
+    let retention_file = directory.join("android-retention.apply");
+    let retention = std::env::var_os("DAGAZ_ANDROID_LIBRARY_RETENTION").is_some();
     let download_recovery = std::env::var_os("DAGAZ_ANDROID_DOWNLOAD_RECOVERY").is_some();
+    if retention && retention_file.exists() {
+        std::fs::remove_file(&retention_file).unwrap();
+    }
     if download_recovery && resume_file.exists() {
         std::fs::remove_file(&resume_file).unwrap();
     }
@@ -224,6 +264,17 @@ async fn android_pairing_fixture() {
                 if finished.exists() {
                     break std::fs::read_to_string(&finished).unwrap();
                 }
+                if retention
+                    && std::fs::read_to_string(&retention_file)
+                        .is_ok_and(|value| value.trim() == "apply")
+                {
+                    let track = serde_json::from_value(settings["track_id"].clone()).unwrap();
+                    if let Err(error) = expire_library_and_delete_track(&server, track).await {
+                        eprintln!("Retention fixture mutation failed: {error}");
+                        break "retention fixture mutation failed".to_owned();
+                    }
+                    std::fs::write(&retention_file, "done").unwrap();
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         });
@@ -249,6 +300,9 @@ async fn android_pairing_fixture() {
     std::fs::remove_file(&ready).unwrap();
     if download_recovery && resume_file.exists() {
         std::fs::remove_file(&resume_file).unwrap();
+    }
+    if retention && retention_file.exists() {
+        std::fs::remove_file(&retention_file).unwrap();
     }
     assert_eq!(result.expect("Android fixture failed").trim(), "ok");
     if let Some(probe) = download {

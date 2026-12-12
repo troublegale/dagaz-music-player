@@ -74,9 +74,10 @@ download completes.
 The RustFS fixture covers an interrupted download resumed after reopening the
 store, shared copies across a track, playlist and album, and refresh after a
 tag edit at a lower selection quality. It verifies that removing a selection
-preserves other references and that deleting a track on the server removes
-its partial file while the completed file, thumbnail and playlist snapshot
-remain available after server shutdown. The local storage test covers a
+preserves other references. Deleting a track on the server removes its partial
+file. Refreshing the playlist removes the deleted track from the snapshot. Its
+completed file and thumbnail remain available after server shutdown until the
+user removes the local copy. The local storage test covers a
 corrupted replacement and a failed file rename, with the old copy still
 readable in both cases. The native audio test also plays the saved MP3 from
 a local file after shutting down its loopback server.

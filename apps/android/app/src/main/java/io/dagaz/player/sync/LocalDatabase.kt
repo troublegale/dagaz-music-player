@@ -57,6 +57,7 @@ interface LocalDao {
     @Insert(onConflict=OnConflictStrategy.REPLACE) fun pin(row:LocalPin)
     @Query("SELECT * FROM pins WHERE selection=:id ORDER BY position") fun pins(id:String):List<LocalPin>
     @Query("SELECT (SELECT COUNT(*) FROM pins WHERE track=:id)+(SELECT COUNT(*) FROM pending_pins WHERE track=:id)") fun pinCount(id:String):Int
+    @Query("SELECT track FROM pins UNION SELECT track FROM pending_pins") fun watchPinnedTracks():Flow<List<String>>
     @Query("UPDATE local_media SET candidate=NULL,error=CASE WHEN ready IS NULL THEN 'Трек удалён на сервере' ELSE NULL END WHERE track IN(SELECT id FROM catalog WHERE entity='track' AND deleted=1)") fun cancelDeletedCandidates()
     @Query("SELECT * FROM local_media WHERE track=:id") fun media(id:String):LocalMedia?
     @Query("SELECT * FROM local_media") fun media():List<LocalMedia>

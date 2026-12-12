@@ -27,6 +27,7 @@ pub struct OfflineStore {
     pub(crate) dir: PathBuf,
     pub(crate) sync_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     stream_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    selection_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +44,7 @@ pub struct OfflineTrack {
     pub track: Track,
     pub media: LocalMedia,
     pub deleted: bool,
+    pub detached: bool,
 }
 
 pub struct Selection {
@@ -107,6 +109,7 @@ impl OfflineStore {
             dir,
             sync_lock: Default::default(),
             stream_lock: Default::default(),
+            selection_lock: Default::default(),
         };
         store.cleanup().await;
         Ok(store)
@@ -272,7 +275,7 @@ impl OfflineStore {
     }
 
     pub async fn search(&self, text: &str) -> Result<Vec<OfflineTrack>, ClientError> {
-        let rows = sqlx::query("SELECT c.payload,c.deleted,m.revision AS media_revision,m.quality,m.sha,m.bytes,m.name FROM catalog c JOIN local_media m ON c.id=m.track WHERE c.kind='track' AND c.slot='live' AND instr(c.search,?)>0 ORDER BY c.search,c.id")
+        let rows = sqlx::query("SELECT c.payload,c.deleted,m.revision AS media_revision,m.quality,m.sha,m.bytes,m.name,NOT EXISTS(SELECT 1 FROM pins WHERE track=m.track) AS detached FROM catalog c JOIN local_media m ON c.id=m.track WHERE c.kind='track' AND c.slot='live' AND instr(c.search,?)>0 ORDER BY c.search,c.id")
             .bind(text.trim().to_lowercase()).fetch_all(&self.db).await.map_err(storage)?;
         let tracks: Vec<OfflineTrack> = rows
             .iter()
@@ -281,6 +284,7 @@ impl OfflineStore {
                     track: decode(row.try_get("payload").map_err(storage)?)?,
                     media: self.media_row(row)?,
                     deleted: row.try_get("deleted").map_err(storage)?,
+                    detached: row.try_get("detached").map_err(storage)?,
                 })
             })
             .collect::<Result<_, ClientError>>()?;
@@ -325,6 +329,7 @@ impl OfflineStore {
         label: &str,
         members: &[Uuid],
     ) -> Result<(), ClientError> {
+        let _lock = self.selection_lock.lock().await;
         self.pin_selection(id, label, members, None).await
     }
 
@@ -337,7 +342,6 @@ impl OfflineStore {
     ) -> Result<(), ClientError> {
         let mut tx = self.db.begin().await.map_err(storage)?;
         let id = id.to_string();
-        let old_members = Self::members(&mut tx, &id).await?;
         sqlx::query("INSERT INTO selections VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,request=excluded.request")
             .bind(&id).bind(label).bind(request).execute(&mut *tx).await.map_err(storage)?;
         sqlx::query("DELETE FROM pins WHERE selection=?")
@@ -354,7 +358,6 @@ impl OfflineStore {
                 .await
                 .map_err(storage)?;
         }
-        Self::release_unpinned(&mut tx, old_members).await?;
         sqlx::query("DELETE FROM transfers WHERE selection=?")
             .bind(&id)
             .execute(&mut *tx)
@@ -366,6 +369,7 @@ impl OfflineStore {
     }
 
     pub async fn remove_selection(&self, id: Uuid) -> Result<(), ClientError> {
+        let _lock = self.selection_lock.lock().await;
         let mut tx = self.db.begin().await.map_err(storage)?;
         let id = id.to_string();
         let members = Self::members(&mut tx, &id).await?;
@@ -375,6 +379,15 @@ impl OfflineStore {
             .await
             .map_err(storage)?;
         Self::release_unpinned(&mut tx, members).await?;
+        tx.commit().await.map_err(storage)?;
+        self.cleanup().await;
+        Ok(())
+    }
+
+    pub async fn remove_detached_track(&self, id: Uuid) -> Result<(), ClientError> {
+        let _lock = self.selection_lock.lock().await;
+        let mut tx = self.db.begin().await.map_err(storage)?;
+        Self::release_unpinned(&mut tx, vec![id.to_string()]).await?;
         tx.commit().await.map_err(storage)?;
         self.cleanup().await;
         Ok(())
@@ -473,6 +486,7 @@ impl OfflineStore {
         mode: DownloadMode,
         cancel: CancellationToken,
     ) -> Result<(), ClientError> {
+        let _lock = self.selection_lock.lock().await;
         let request_json = serde_json::to_string(&request).map_err(storage)?;
         let selection_key = selection.to_string();
         let (operation, saved): (String, Option<String>) = sqlx::query_as("INSERT INTO transfers VALUES(?,?,NULL,?,?,?) ON CONFLICT(selection) DO UPDATE SET operation=CASE WHEN request=excluded.request THEN operation ELSE excluded.operation END, manifest=CASE WHEN request=excluded.request THEN manifest ELSE NULL END,request=excluded.request,label=excluded.label,mode=excluded.mode RETURNING operation,manifest")

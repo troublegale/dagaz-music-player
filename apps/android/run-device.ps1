@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
+    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
     [string]$MetroWifiAdb
 )
 $ErrorActionPreference='Stop'
@@ -73,9 +73,11 @@ $previousMediaFlag=$env:DAGAZ_ANDROID_MEDIA
 $previousWindowsExe=$env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE
 $previousMetroFlag=$env:DAGAZ_ANDROID_METRO
 $previousDownloadFlag=$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY
+$previousRetentionFlag=$env:DAGAZ_ANDROID_LIBRARY_RETENTION
 try {
-    if($Phase -in @('ServerPlayback','ServerOffline','DownloadRecovery','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -in @('ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
     if($Phase -eq 'DownloadRecovery'){$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY='1'}else{Remove-Item Env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY -ErrorAction SilentlyContinue}
+    if($Phase -eq 'LibraryRetention'){$env:DAGAZ_ANDROID_LIBRARY_RETENTION='1'}else{Remove-Item Env:DAGAZ_ANDROID_LIBRARY_RETENTION -ErrorAction SilentlyContinue}
     if($Phase -eq 'Metro'){
         $env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}
     }elseif($Phase -eq 'StreamRecovery'){
@@ -97,6 +99,7 @@ try {
     $env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE=$previousWindowsExe
     $env:DAGAZ_ANDROID_METRO=$previousMetroFlag
     $env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY=$previousDownloadFlag
+    $env:DAGAZ_ANDROID_LIBRARY_RETENTION=$previousRetentionFlag
 }
 $timer=[Diagnostics.Stopwatch]::StartNew()
 while(!(Test-Path -LiteralPath $ready)) {
@@ -136,12 +139,26 @@ try {
         $linked=$true
         Set-Content -LiteralPath (Join-Path $fixture android-download.resume) -Value 'resume'
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#resumeInterruptedDownload' 1 $extra
-    }elseif($Phase -eq 'ServerOffline'){
+    }elseif($Phase -in @('ServerOffline','LibraryRetention')){
         $nonce=[guid]::NewGuid().ToString()
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#downloadFixture' 1 @{server_url=$settings.url;pairing_code=$settings.code;album_id=$settings.album_id;playlist_id=$settings.playlist_id;fixture_nonce=$nonce}
+        $extra=@{server_url=$settings.url;fixture_nonce=$nonce}
+        if($Phase -eq 'LibraryRetention'){
+            Invoke-Adb shell am force-stop io.dagaz.player
+            $mutation=Join-Path $fixture android-retention.apply
+            Set-Content -LiteralPath $mutation -Value 'apply'
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            while(([string](Get-Content -LiteralPath $mutation -Raw)).Trim() -ne 'done'){
+                if($process.HasExited -or $timer.Elapsed.TotalSeconds -gt 20){throw 'Could not expire the test snapshots and delete the test track'}
+                Start-Sleep -Milliseconds 200
+            }
+            $extra.deleted_track_id=$settings.track_id
+            Invoke-Tests 'io.dagaz.player.ServerOfflineTest#refreshExpiredLibraryAndPlaylist' 1 $extra
+            Invoke-Adb shell am force-stop io.dagaz.player
+        }
         Invoke-Adb reverse --remove "tcp:$port"
         $linked=$false
-        Invoke-Tests 'io.dagaz.player.ServerOfflineTest#coldStartWithoutServer' 1 @{server_url=$settings.url;fixture_nonce=$nonce}
+        Invoke-Tests 'io.dagaz.player.ServerOfflineTest#coldStartWithoutServer' 1 $extra
     }elseif($Phase -eq 'StreamRecovery'){
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#recoversStreamOnSamePhone' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id}
     }elseif($Phase -in @('CrossDevice','Metro')){

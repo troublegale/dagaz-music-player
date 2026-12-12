@@ -698,6 +698,11 @@ impl Dagaz {
                         .on_click(cx.listener(move |this, _, _, cx| this.start_track(index, cx))),
                 )
                 .children(badge)
+                .children(
+                    offline
+                        .then(|| self.remove_detached_button(track.id, index, cx))
+                        .flatten(),
+                )
                 .children((!offline).then(|| {
                     self.offline_button(
                         SelectionKind::Track,

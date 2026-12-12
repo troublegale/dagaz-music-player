@@ -493,13 +493,33 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
         .await
         .unwrap();
     assert_eq!(offline_playback.track_id, Some(updated.id));
+    store.remove_detached_track(updated.id).await.unwrap();
+    assert!(store.ready(updated.id).await.unwrap().is_some());
+    store
+        .download(
+            &connection,
+            two,
+            "Метро",
+            ManifestCreate {
+                kind: SelectionKind::Playlist,
+                id: playlist.id,
+                quality: Quality::Low,
+            },
+            DownloadMode::Refresh,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(store.selection_tracks(two).await.unwrap().is_empty());
+    assert!(store.ready(updated.id).await.unwrap().is_some());
     drop(store);
     server.finish().await;
     let reopened = OfflineStore::open(profile.path(), &origin).await.unwrap();
     let results = reopened.search("НОЧНОЙ").await.unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].deleted);
-    assert_eq!(reopened.selection_tracks(two).await.unwrap().len(), 2);
+    assert!(results[0].detached);
+    assert!(reopened.selection_tracks(two).await.unwrap().is_empty());
     assert!(reopened.cover(artwork).await.is_some());
     assert!(
         !tokio::fs::read(&results[0].media.path)
@@ -507,6 +527,9 @@ async fn windows_saved_playlist_uses_shared_copy_after_server_deletion() {
             .unwrap()
             .is_empty()
     );
+    reopened.remove_detached_track(updated.id).await.unwrap();
+    assert!(reopened.ready(updated.id).await.unwrap().is_none());
+    assert!(!results[0].media.path.exists());
 }
 
 #[tokio::test]

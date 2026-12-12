@@ -13,7 +13,7 @@ import io.dagaz.player.api.*
 import io.dagaz.player.library.*
 import io.dagaz.player.sync.LocalSelection
 
-data class DownloadRow(val track:Track,val ready:MediaDescriptor?,val pending:Boolean,val deleted:Boolean,val error:String?,val outdated:Boolean=false)
+data class DownloadRow(val track:Track,val ready:MediaDescriptor?,val pending:Boolean,val deleted:Boolean,val error:String?,val outdated:Boolean,val detached:Boolean)
 data class DownloadsState(val rows:List<DownloadRow> = emptyList(),val selections:List<LocalSelection> = emptyList())
 
 @UnstableApi
@@ -38,7 +38,12 @@ fun DownloadsScreen(model:LibraryViewModel) {
             }
             val rows=downloads.rows.filter{listOfNotNull(it.track.title,it.track.filename,it.track.artist,it.track.album).any{name->name.contains(query,true)}}
             items(rows,key={it.track.id.toString()}){row->
-                ListItem(leadingContent={LocalCover(row.track)},headlineContent={Text(row.track.title?:row.track.filename)},supportingContent={Text(listOfNotNull(row.track.artist,row.ready?.let{qualityText(it.effectiveQuality)},if(row.deleted)"Удалён на сервере" else if(row.outdated)"Есть обновление" else null,if(row.pending)"Скачивается…" else null,row.error).joinToString(" · "))},modifier=Modifier.clickable(enabled=row.ready!=null){model.playDownloaded(row.track)})
+                ListItem(
+                    leadingContent={LocalCover(row.track)},headlineContent={Text(row.track.title?:row.track.filename)},
+                    supportingContent={Text(listOfNotNull(row.track.artist,row.ready?.let{qualityText(it.effectiveQuality)},if(row.deleted)"Удалён на сервере" else if(row.outdated)"Есть обновление" else null,if(row.pending)"Скачивается…" else null,row.error).joinToString(" · "))},
+                    modifier=Modifier.clickable(enabled=row.ready!=null){model.playDownloaded(row.track)},
+                    trailingContent=if(row.detached){{TextButton(onClick={model.removeDetachedDownload(row.track.id)}){Text("Убрать с устройства")}}}else null,
+                )
             }
             if(downloads.rows.isEmpty())item{Text("Скачай трек, альбом или плейлист из библиотеки",Modifier.padding(24.dp))}
         }
