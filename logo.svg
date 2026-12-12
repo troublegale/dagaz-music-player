@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#330B57" />
+      <stop offset="100%" stop-color="#19052E" />
+    </linearGradient>
+
+    
+    <linearGradient id="runeGrad" x1="86" y1="256" x2="426" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#d1a5fa" />
+      <stop offset="25%" stop-color="#e0bfff" />
+      <stop offset="50%" stop-color="#F5D0FE" />
+      <stop offset="75%" stop-color="#e0bfff" />
+      <stop offset="100%" stop-color="#d1a5fa" />
+    </linearGradient>
+  </defs>
+
+  
+  <rect x="0" y="0" width="512" height="512" rx="115" fill="url(#bgGrad)" />
+
+  
+  
+  <rect x="74" y="170" width="28" height="172" rx="14" fill="url(#runeGrad)" />
+
+  
+  <rect x="130" y="130" width="28" height="252" rx="14" fill="url(#runeGrad)" />
+
+  
+  <rect x="354" y="130" width="28" height="252" rx="14" fill="url(#runeGrad)" />
+
+  
+  <rect x="410" y="170" width="28" height="172" rx="14" fill="url(#runeGrad)" />
+
+  
+  <line x1="144" y1="144" x2="368" y2="368" fill="none" stroke="url(#runeGrad)" stroke-width="28" stroke-linecap="round" />
+
+  
+  <line x1="144" y1="368" x2="368" y2="144" fill="none" stroke="url(#runeGrad)" stroke-width="28" stroke-linecap="round" />
+</svg>
