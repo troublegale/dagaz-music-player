@@ -273,6 +273,12 @@ class ServerPlaybackTest {
                 UUID.randomUUID(), epoch, PlaybackAction.transfer,
                 buildJsonObject { put("target_device_id", target.toString()) }
             )
+            suspend fun listenOn(device: String) {
+                if (scenarioName == "CrossDeviceListen") {
+                    android.util.Log.i("DagazCrossDevice", "Listening on $device for 7 seconds")
+                    delay(7_000)
+                }
+            }
             val phone = playing(paired.deviceId)
             assertTrue(withContext(Dispatchers.Main) { player.isPlaying })
             assertEquals(1, starts.get())
@@ -280,12 +286,14 @@ class ServerPlaybackTest {
                 verifyOfflineTakeover(api, session, windows, player, starts, phone, metroWifi)
                 return@runBlocking
             }
+            listenOn("Poco")
             val outgoing = transfer(phone.epoch, windows)
             api.playbackCommand(session, outgoing)
             val pc = playing(windows)
             assertTrue(pc.epoch > phone.epoch)
             assertFalse(withContext(Dispatchers.Main) { player.isPlaying })
             assertEquals(1, starts.get())
+            listenOn("Windows")
             val incoming = transfer(pc.epoch, paired.deviceId)
             val accepted = api.playbackCommand(session, incoming)
             assertEquals(accepted, api.playbackCommand(session, incoming))
@@ -295,6 +303,7 @@ class ServerPlaybackTest {
             assertEquals(2, starts.get())
             assertTrue("Playback position moved backwards on Windows", pc.positionMs >= phone.positionMs - 500)
             assertTrue("Playback position moved backwards on Android", startPosition.get() >= pc.positionMs - 500)
+            listenOn("Poco")
             android.util.Log.i(
                 "DagazCrossDevice",
                 "phone=${phone.epoch}/${phone.positionMs} windows=${pc.epoch}/${pc.positionMs} " +

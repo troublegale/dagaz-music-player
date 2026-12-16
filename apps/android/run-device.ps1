@@ -1,8 +1,10 @@
 param(
     [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','Offline','Playback','ScreenLock','Headset','LibraryEditor','CrossEditor','Handoff','CrossDevice','HandoffFailure','HandoffReplay','Metro','StreamRecovery')][string]$Phase='Pairing',
-    [string]$MetroWifiAdb
+    [string]$MetroWifiAdb,
+    [switch]$Listen
 )
 $ErrorActionPreference='Stop'
+if($Listen -and $Phase -ne 'CrossDevice'){throw 'Listening requires the CrossDevice phase'}
 $repoRoot=(Resolve-Path -LiteralPath "$PSScriptRoot/../..").Path
 $adb=(Resolve-Path -LiteralPath "$repoRoot/.tools/android/platform-tools/adb.exe").Path
 $fixture=(Resolve-Path -LiteralPath "$repoRoot/.superpowers/sdd/2026-11-18-dagaz-music-player-plan").Path
@@ -175,7 +177,7 @@ try {
     }elseif($Phase -eq 'StreamRecovery'){
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#recoversStreamOnSamePhone' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id}
     }elseif($Phase -in @('CrossDevice','HandoffFailure','HandoffReplay','Metro')){
-        $scenario=if($MetroWifiAdb){'MetroWifi'}else{$Phase}
+        $scenario=if($MetroWifiAdb){'MetroWifi'}elseif($Listen){'CrossDeviceListen'}else{$Phase}
         $extra=@{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id;playback_scenario=$scenario}
         if($Phase -eq 'HandoffFailure'){$extra.observer_code=$settings.observer_code}
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 $extra
