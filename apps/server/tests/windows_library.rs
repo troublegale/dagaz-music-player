@@ -6,6 +6,9 @@ use dagaz_protocol::{JobStatus, MetadataPatch, Patch, Quality, TrackRevision};
 use dagaz_windows::{ClientError, ServerConnection, UploadDraft};
 use uuid::Uuid;
 
+#[path = "common/handoff_replay.rs"]
+mod handoff_replay;
+
 #[cfg(feature = "windows-audio-tests")]
 #[path = "windows_library/audio_quality.rs"]
 mod audio_quality;
@@ -218,7 +221,9 @@ async fn windows_native_handoff_between_profiles() {
 
     let exe = std::env::var_os("DAGAZ_WINDOWS_TEST_EXE")
         .expect("set the path to the built Windows client");
-    let server = TestServer::spawn().await;
+    let mut server = TestServer::spawn().await;
+    let replay = handoff_replay::HandoffReplay::default();
+    server.restart_with_router(|app| replay.wrap(app)).await;
     let audio = common::audio::import_bytes(
         &server,
         "native-handoff.mp3",
@@ -281,35 +286,48 @@ async fn windows_native_handoff_between_profiles() {
         .await
         .unwrap();
     let mut owner = source;
-    for next in [target, source] {
+    for (index, next) in [target, source].into_iter().enumerate() {
         let current = wait_until(owner, |state| {
             state.owner_device_id == Some(owner.device_id())
                 && !state.paused
                 && state.last_report_sequence > 0
         })
         .await;
-        next.playback_command(&PlaybackCommand {
+        let command = PlaybackCommand {
             operation_id: Uuid::new_v4(),
             expected_epoch: current.epoch,
             action: PlaybackAction::Transfer {
                 target_device_id: next.device_id(),
             },
-        })
-        .await
-        .unwrap();
+        };
+        if index == 0 {
+            replay.transfer(next, &command).await.unwrap();
+        } else {
+            next.playback_command(&command).await.unwrap();
+        }
         let transferred = wait_until(next, |state| {
             state.owner_device_id == Some(next.device_id())
                 && !state.paused
                 && state.last_report_sequence > 0
         })
         .await;
-        assert!(transferred.epoch > current.epoch);
+        assert_eq!(transferred.epoch, current.epoch + 1);
         assert_eq!(transferred.play_order, vec![1, 0]);
         assert_eq!(transferred.queue_index, Some(1));
         assert!(
             (current.position_ms.saturating_sub(500)..current.position_ms + 4000)
                 .contains(&transferred.position_ms)
         );
+        if index == 0 {
+            wait_until(next, |state| {
+                state.epoch == transferred.epoch
+                    && state.owner_device_id == transferred.owner_device_id
+                    && !state.paused
+                    && state.position_ms > transferred.position_ms
+            })
+            .await;
+        }
+        replay.assert_started_once(command.operation_id);
         owner = next;
     }
     drop(windows);

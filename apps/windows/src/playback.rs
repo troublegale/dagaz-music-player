@@ -219,6 +219,16 @@ impl ServerConnection {
         self.playback_post("api/v1/playback/commands", command)
             .await
     }
+
+    pub async fn retry_playback_command(
+        &self,
+        command: &PlaybackCommand,
+    ) -> Result<PlaybackState, ClientError> {
+        match self.playback_command(command).await {
+            Err(ClientError::ServerUnavailable) => self.playback_command(command).await,
+            result => result,
+        }
+    }
     pub async fn playback_report(
         &self,
         report: &PlaybackReport,

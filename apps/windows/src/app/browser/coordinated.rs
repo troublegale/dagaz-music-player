@@ -113,14 +113,9 @@ impl Dagaz {
             String::new()
         };
         let device = connection.device_id();
-        let task = self.runtime.spawn(async move {
-            let result = connection.playback_command(&cmd).await;
-            if matches!(result, Err(ClientError::ServerUnavailable)) {
-                connection.playback_command(&cmd).await
-            } else {
-                result
-            }
-        });
+        let task = self
+            .runtime
+            .spawn(async move { connection.retry_playback_command(&cmd).await });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or(Err(ClientError::ServerUnavailable));
             let _ = this.update(cx, |this, cx| {
