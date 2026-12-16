@@ -6,6 +6,9 @@ mod download;
 mod editor;
 
 #[cfg(windows)]
+#[path = "android_pairing/handoff_failure.rs"]
+mod handoff_failure;
+#[cfg(windows)]
 #[path = "android_pairing/metro.rs"]
 mod metro;
 
@@ -136,24 +139,47 @@ async fn android_pairing_fixture() {
         std::fs::remove_file(&finished).unwrap();
     }
     let mut server = TestServer::spawn().await;
+    let metro_mode = std::env::var("DAGAZ_ANDROID_METRO").ok();
+    #[cfg(windows)]
+    let fault = (metro_mode.as_deref() == Some("handoff-failure"))
+        .then(handoff_failure::HandoffFailure::default);
     let cross_editor = std::env::var_os("DAGAZ_ANDROID_CROSS_EDITOR")
         .is_some()
         .then(editor::CrossEditor::default);
     if let Some(editor) = &cross_editor {
         server.restart_with_router(|app| editor.wrap(app)).await;
+    } else if metro_mode.as_deref() == Some("handoff-failure") {
+        #[cfg(windows)]
+        server
+            .restart_with_router(|app| fault.as_ref().unwrap().wrap(app))
+            .await;
+        #[cfg(not(windows))]
+        panic!("Handoff failure fixture requires Windows");
     } else {
         server.restart().await;
     }
     let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
     let mut settings = serde_json::json!({"url":server.url,"code":code});
-    let metro_mode = std::env::var("DAGAZ_ANDROID_METRO").ok();
+    #[cfg(windows)]
+    if fault.is_some() {
+        settings["observer_code"] =
+            serde_json::json!(dagaz_server::new_pairing_code(&server.db).await.unwrap());
+    }
     let wifi_metro = metro_mode.as_deref() == Some("wifi");
     let stream_recovery = metro_mode.as_deref() == Some("stream");
     #[cfg(windows)]
     let peer = if let Some(exe) = std::env::var_os("DAGAZ_CROSS_DEVICE_WINDOWS_EXE") {
         let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
+        let address = if let Some(fault) = &fault {
+            let upstream = server.url.strip_prefix("http://").unwrap().parse().unwrap();
+            let (address, link) = metro::phone_link(upstream, false).await;
+            fault.windows_link.set(link).unwrap();
+            format!("http://{address}")
+        } else {
+            server.url.clone()
+        };
         let windows = dagaz_windows::ServerConnection::pair(
-            server.url.parse().unwrap(),
+            address.parse().unwrap(),
             &code,
             "Windows cross-device fixture",
         )
@@ -267,7 +293,7 @@ async fn android_pairing_fixture() {
     };
     let result = {
         #[cfg(windows)]
-        let metro = if metro_mode.is_some() {
+        let metro = if metro_mode.is_some() && fault.is_none() {
             let link = if wifi_metro {
                 None
             } else {
@@ -345,7 +371,19 @@ async fn android_pairing_fixture() {
         } else {
             #[cfg(windows)]
             {
-                if let Some(metro) = metro {
+                if fault.is_some() {
+                    let track = serde_json::from_value(settings["track_id"].clone()).unwrap();
+                    let peer = peer.as_ref().expect("Windows source process");
+                    tokio::try_join!(
+                        async { completion.await.map_err(|error| error.to_string()) },
+                        async {
+                            handoff_failure::start_source(&peer.connection, track)
+                                .await
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                    .map(|(result, ())| result)
+                } else if let Some(metro) = metro {
                     tokio::select! {
                         result = completion => result.map_err(|error| error.to_string()),
                         result = metro => Err(result.expect_err("Metro link ended unexpectedly").to_string()),

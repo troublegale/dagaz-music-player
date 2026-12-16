@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','Offline','Playback','ScreenLock','Headset','LibraryEditor','CrossEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
+    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','Offline','Playback','ScreenLock','Headset','LibraryEditor','CrossEditor','Handoff','CrossDevice','HandoffFailure','Metro','StreamRecovery')][string]$Phase='Pairing',
     [string]$MetroWifiAdb
 )
 $ErrorActionPreference='Stop'
@@ -85,7 +85,7 @@ $previousDownloadFlag=$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY
 $previousRetentionFlag=$env:DAGAZ_ANDROID_LIBRARY_RETENTION
 $previousEditorFlag=$env:DAGAZ_ANDROID_CROSS_EDITOR
 try {
-    if($Phase -in @('ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
+    if($Phase -in @('ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','CrossDevice','HandoffFailure','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
     if($Phase -eq 'DownloadRecovery'){$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY='1'}else{Remove-Item Env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY -ErrorAction SilentlyContinue}
     if($Phase -eq 'LibraryRetention'){$env:DAGAZ_ANDROID_LIBRARY_RETENTION='1'}else{Remove-Item Env:DAGAZ_ANDROID_LIBRARY_RETENTION -ErrorAction SilentlyContinue}
     if($Phase -eq 'CrossEditor'){$env:DAGAZ_ANDROID_CROSS_EDITOR='1'}else{Remove-Item Env:DAGAZ_ANDROID_CROSS_EDITOR -ErrorAction SilentlyContinue}
@@ -93,10 +93,12 @@ try {
         $env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}
     }elseif($Phase -eq 'StreamRecovery'){
         $env:DAGAZ_ANDROID_METRO='stream'
+    }elseif($Phase -eq 'HandoffFailure'){
+        $env:DAGAZ_ANDROID_METRO='handoff-failure'
     }else{
         Remove-Item Env:DAGAZ_ANDROID_METRO -ErrorAction SilentlyContinue
     }
-    if($Phase -in @('CrossDevice','Metro')){
+    if($Phase -in @('CrossDevice','HandoffFailure','Metro')){
         & $cargo build -p dagaz-windows --features ui
         if($LASTEXITCODE -ne 0){throw 'Windows client build failed'}
         $metadata=& $cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -170,9 +172,11 @@ try {
         Invoke-Tests 'io.dagaz.player.ServerOfflineTest#coldStartWithoutServer' 1 $extra
     }elseif($Phase -eq 'StreamRecovery'){
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#recoversStreamOnSamePhone' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id}
-    }elseif($Phase -in @('CrossDevice','Metro')){
+    }elseif($Phase -in @('CrossDevice','HandoffFailure','Metro')){
         $scenario=if($MetroWifiAdb){'MetroWifi'}else{$Phase}
-        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id;playback_scenario=$scenario}
+        $extra=@{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id;playback_scenario=$scenario}
+        if($Phase -eq 'HandoffFailure'){$extra.observer_code=$settings.observer_code}
+        Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 $extra
     }elseif($Phase -eq 'LibraryEditor'){
         Invoke-Tests 'io.dagaz.player.SafUploadTest#expiredUploadCanRestartAfterRebindingWithoutSelectingFileAgain,io.dagaz.player.SafUploadTest#multipleUrisResumeWithoutFilesystemPath' 2 @{server_url=$settings.url;pairing_code=$settings.code}
     }elseif($Phase -eq 'CrossEditor'){

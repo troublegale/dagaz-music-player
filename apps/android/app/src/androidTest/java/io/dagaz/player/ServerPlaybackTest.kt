@@ -17,6 +17,7 @@ import io.dagaz.player.downloads.DagazDownloadService
 import io.dagaz.player.downloads.DownloadRepository
 import io.dagaz.player.playback.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -214,6 +215,11 @@ class ServerPlaybackTest {
             withTimeout(12_000) {
                 while (api.devices(session).count { it.online && it.id in setOf(windows, paired.deviceId) } != 2) delay(100)
             }
+            if (scenarioName == "HandoffFailure") {
+                val observer = api.pair(requireNotNull(args.getString("observer_code")), "Handoff observer")
+                verifyFailedTransfers(api, session, Session(api.baseUrl, observer.deviceId, observer.token), windows, player, starts)
+                return@runBlocking
+            }
             if (metro) {
                 val repo = DownloadRepository.get(context, session)
                 downloads = repo
@@ -391,6 +397,64 @@ class ServerPlaybackTest {
             assertEquals(later.epoch, afterListening.epoch)
             assertFalse(afterListening.paused)
             assertTrue(afterListening.positionMs > later.positionMs)
+        }
+    }
+
+    private suspend fun verifyFailedTransfers(
+        api: DagazApi, session: Session, observer: Session, windows: UUID, player: MediaController, starts: AtomicInteger,
+    ) = coroutineScope {
+        val events = api.playbackEvents(observer).produceIn(this)
+        try {
+            suspend fun nextEvent(predicate: (PlaybackEvent) -> Boolean): PlaybackEvent = withTimeout(15_000) {
+                var event = Wire.json.decodeFromString<PlaybackEvent>(events.receive())
+                while (!predicate(event)) {
+                    event = Wire.json.decodeFromString<PlaybackEvent>(events.receive())
+                }
+                event
+            }
+            suspend fun windowsPlaying(after: Long): PlaybackState = withTimeout(7_000) {
+                var state = api.playbackState(session)
+                while (state.ownerDeviceId != windows || state.paused || state.lastReportSequence <= after) {
+                    delay(100)
+                    state = api.playbackState(session)
+                }
+                state
+            }
+            suspend fun request(state: PlaybackState): UUID {
+                val operation = UUID.randomUUID()
+                api.playbackCommand(session, PlaybackCommand(
+                    operation, state.epoch, PlaybackAction.transfer,
+                    buildJsonObject { put("target_device_id", session.deviceId.toString()) }
+                ))
+                return operation
+            }
+            suspend fun failed(operation: UUID, code: String) {
+                val event = nextEvent { event ->
+                    assertNotEquals(session.deviceId, event.state?.ownerDeviceId)
+                    event.operationId == operation && event.type == "transfer_failed"
+                }
+                assertEquals(code, event.code)
+                assertEquals(0, starts.get())
+                assertFalse(withContext(Dispatchers.Main) { player.isPlaying })
+            }
+
+            nextEvent { it.type == "playback_state" }
+            val initial = windowsPlaying(0)
+            val first = request(initial)
+            val advancing = windowsPlaying(initial.lastReportSequence)
+            assertEquals(initial.epoch, advancing.epoch)
+            assertTrue(advancing.positionMs > initial.positionMs)
+            failed(first, "prepare_timeout")
+            val stillPlaying = windowsPlaying(advancing.lastReportSequence)
+            assertEquals(initial.epoch, stillPlaying.epoch)
+
+            failed(request(stillPlaying), "stop_timeout")
+            val paused = api.playbackState(session)
+            assertEquals(windows, paused.ownerDeviceId)
+            assertTrue(paused.paused)
+            assertFalse(api.devices(session).single { it.id == windows }.online)
+        } finally {
+            events.cancel()
         }
     }
 
