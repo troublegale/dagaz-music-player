@@ -4,6 +4,8 @@ use common::TestServer;
 mod download;
 #[path = "android_pairing/editor.rs"]
 mod editor;
+#[path = "android_pairing/handoff_timing.rs"]
+mod handoff_timing;
 
 #[cfg(windows)]
 #[path = "android_pairing/handoff_failure.rs"]
@@ -143,6 +145,9 @@ async fn android_pairing_fixture() {
     }
     let mut server = TestServer::spawn().await;
     let metro_mode = std::env::var("DAGAZ_ANDROID_METRO").ok();
+    let timing = (metro_mode.is_none()
+        && std::env::var_os("DAGAZ_CROSS_DEVICE_WINDOWS_EXE").is_some())
+    .then(handoff_timing::HandoffTiming::default);
     #[cfg(windows)]
     let fault = (metro_mode.as_deref() == Some("handoff-failure"))
         .then(handoff_failure::HandoffFailure::default);
@@ -154,6 +159,8 @@ async fn android_pairing_fixture() {
         .then(editor::CrossEditor::default);
     if let Some(editor) = &cross_editor {
         server.restart_with_router(|app| editor.wrap(app)).await;
+    } else if let Some(timing) = &timing {
+        server.restart_with_router(|app| timing.wrap(app)).await;
     } else if matches!(
         metro_mode.as_deref(),
         Some("handoff-failure" | "handoff-replay")
@@ -436,6 +443,9 @@ async fn android_pairing_fixture() {
         std::fs::remove_file(&retention_file).unwrap();
     }
     assert_eq!(result.expect("Android fixture failed").trim(), "ok");
+    if let Some(timing) = timing {
+        timing.assert_positions();
+    }
     if let Some(probe) = download {
         probe.assert_resumed();
     }

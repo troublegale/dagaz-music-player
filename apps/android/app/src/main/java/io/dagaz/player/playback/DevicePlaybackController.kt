@@ -260,7 +260,7 @@ internal class DevicePlaybackController(
                 if (start) {
                     started = key
                     ready = null
-                    ack(key, AckPhase.started)
+                    ack(key, AckPhase.started, player.currentPosition.coerceAtLeast(0))
                 } else {
                     ready = key
                     ack(key, AckPhase.ready)

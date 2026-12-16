@@ -400,7 +400,8 @@ impl Dagaz {
         if matches!(reply, AckPhase::Started) {
             self.browser.coordinated.last_start = Some((phase.operation, phase.epoch));
         }
-        self.acknowledge(phase.operation, phase.epoch, reply, None);
+        let position = matches!(reply, AckPhase::Started).then(|| milliseconds(status.position));
+        self.acknowledge(phase.operation, phase.epoch, reply, position);
     }
 
     fn apply_remote_state(&mut self, state: PlaybackState, cx: &mut Context<Self>) {
