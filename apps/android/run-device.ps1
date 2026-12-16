@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','Offline','Playback','ScreenLock','Headset','LibraryEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
+    [ValidateSet('Pairing','RealServer','ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','Offline','Playback','ScreenLock','Headset','LibraryEditor','CrossEditor','Handoff','CrossDevice','Metro','StreamRecovery')][string]$Phase='Pairing',
     [string]$MetroWifiAdb
 )
 $ErrorActionPreference='Stop'
@@ -83,10 +83,12 @@ $previousWindowsExe=$env:DAGAZ_CROSS_DEVICE_WINDOWS_EXE
 $previousMetroFlag=$env:DAGAZ_ANDROID_METRO
 $previousDownloadFlag=$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY
 $previousRetentionFlag=$env:DAGAZ_ANDROID_LIBRARY_RETENTION
+$previousEditorFlag=$env:DAGAZ_ANDROID_CROSS_EDITOR
 try {
     if($Phase -in @('ServerPlayback','ServerOffline','DownloadRecovery','LibraryRetention','CrossDevice','Metro','StreamRecovery')){$env:DAGAZ_ANDROID_MEDIA='1'}else{Remove-Item Env:DAGAZ_ANDROID_MEDIA -ErrorAction SilentlyContinue}
     if($Phase -eq 'DownloadRecovery'){$env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY='1'}else{Remove-Item Env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY -ErrorAction SilentlyContinue}
     if($Phase -eq 'LibraryRetention'){$env:DAGAZ_ANDROID_LIBRARY_RETENTION='1'}else{Remove-Item Env:DAGAZ_ANDROID_LIBRARY_RETENTION -ErrorAction SilentlyContinue}
+    if($Phase -eq 'CrossEditor'){$env:DAGAZ_ANDROID_CROSS_EDITOR='1'}else{Remove-Item Env:DAGAZ_ANDROID_CROSS_EDITOR -ErrorAction SilentlyContinue}
     if($Phase -eq 'Metro'){
         $env:DAGAZ_ANDROID_METRO=if($MetroWifiAdb){'wifi'}else{'1'}
     }elseif($Phase -eq 'StreamRecovery'){
@@ -109,6 +111,7 @@ try {
     $env:DAGAZ_ANDROID_METRO=$previousMetroFlag
     $env:DAGAZ_ANDROID_DOWNLOAD_RECOVERY=$previousDownloadFlag
     $env:DAGAZ_ANDROID_LIBRARY_RETENTION=$previousRetentionFlag
+    $env:DAGAZ_ANDROID_CROSS_EDITOR=$previousEditorFlag
 }
 $timer=[Diagnostics.Stopwatch]::StartNew()
 while(!(Test-Path -LiteralPath $ready)) {
@@ -171,7 +174,9 @@ try {
         $scenario=if($MetroWifiAdb){'MetroWifi'}else{$Phase}
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#transfersBetweenWindowsAndAndroid' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;windows_device_id=$settings.windows_device_id;playback_scenario=$scenario}
     }elseif($Phase -eq 'LibraryEditor'){
-        Invoke-Tests 'io.dagaz.player.SafUploadTest' 2 @{server_url=$settings.url;pairing_code=$settings.code}
+        Invoke-Tests 'io.dagaz.player.SafUploadTest#expiredUploadCanRestartAfterRebindingWithoutSelectingFileAgain,io.dagaz.player.SafUploadTest#multipleUrisResumeWithoutFilesystemPath' 2 @{server_url=$settings.url;pairing_code=$settings.code}
+    }elseif($Phase -eq 'CrossEditor'){
+        Invoke-Tests 'io.dagaz.player.SafUploadTest#uploadsAndEditsAlongsideWindows' 1 @{server_url=$settings.url;pairing_code=$settings.code}
     }elseif($Phase -eq 'ServerPlayback'){
         Invoke-Tests 'io.dagaz.player.ServerPlaybackTest#playsRealServerQualitiesAndOriginalAlias' 1 @{server_url=$settings.url;pairing_code=$settings.code;track_id=$settings.track_id;alias_track_id=$settings.alias_track_id}
     }else{Invoke-Tests 'io.dagaz.player.ServerPairingTest' 1 @{server_url=$settings.url;pairing_code=$settings.code}}

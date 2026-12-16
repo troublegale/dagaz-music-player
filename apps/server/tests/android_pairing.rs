@@ -2,6 +2,8 @@ mod common;
 use common::TestServer;
 #[path = "android_pairing/download.rs"]
 mod download;
+#[path = "android_pairing/editor.rs"]
+mod editor;
 
 #[cfg(windows)]
 #[path = "android_pairing/metro.rs"]
@@ -134,7 +136,14 @@ async fn android_pairing_fixture() {
         std::fs::remove_file(&finished).unwrap();
     }
     let mut server = TestServer::spawn().await;
-    server.restart().await;
+    let cross_editor = std::env::var_os("DAGAZ_ANDROID_CROSS_EDITOR")
+        .is_some()
+        .then(editor::CrossEditor::default);
+    if let Some(editor) = &cross_editor {
+        server.restart_with_router(|app| editor.wrap(app)).await;
+    } else {
+        server.restart().await;
+    }
     let code = dagaz_server::new_pairing_code(&server.db).await.unwrap();
     let mut settings = serde_json::json!({"url":server.url,"code":code});
     let metro_mode = std::env::var("DAGAZ_ANDROID_METRO").ok();
@@ -320,20 +329,35 @@ async fn android_pairing_fixture() {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         });
-        #[cfg(windows)]
-        {
-            if let Some(metro) = metro {
-                tokio::select! {
-                    result = completion => result.map_err(|error| error.to_string()),
-                    result = metro => Err(result.expect_err("Metro link ended unexpectedly").to_string()),
+        if let Some(editor) = &cross_editor {
+            tokio::try_join!(
+                async {
+                    let result = completion.await.map_err(|error| error.to_string())?;
+                    if result.trim() == "ok" {
+                        Ok(result)
+                    } else {
+                        Err(result)
+                    }
+                },
+                async { editor.run(&server).await.map_err(|error| error.to_string()) },
+            )
+            .map(|(result, ())| result)
+        } else {
+            #[cfg(windows)]
+            {
+                if let Some(metro) = metro {
+                    tokio::select! {
+                        result = completion => result.map_err(|error| error.to_string()),
+                        result = metro => Err(result.expect_err("Metro link ended unexpectedly").to_string()),
+                    }
+                } else {
+                    completion.await.map_err(|error| error.to_string())
                 }
-            } else {
+            }
+            #[cfg(not(windows))]
+            {
                 completion.await.map_err(|error| error.to_string())
             }
-        }
-        #[cfg(not(windows))]
-        {
-            completion.await.map_err(|error| error.to_string())
         }
     };
     #[cfg(windows)]

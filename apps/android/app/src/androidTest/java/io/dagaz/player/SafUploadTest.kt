@@ -8,12 +8,16 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.dagaz.player.api.*
 import io.dagaz.player.editor.LibraryEditor
+import io.dagaz.player.sync.CatalogSync
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Assume.assumeNotNull
@@ -174,6 +178,85 @@ class SafUploadTest {
         } finally {
             editor.discard(high)
             editor.discard(flac)
+        }
+    }
+
+    @Test fun uploadsAndEditsAlongsideWindows() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val address = args.getString("server_url")
+        val code = args.getString("pairing_code")
+        assumeNotNull(address, code)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val api = DagazApi(address!!)
+        val paired = api.pair(code!!, "Android concurrent editor")
+        val session = Session(api.baseUrl, paired.deviceId, paired.token)
+        val resolver = android.content.ContentResolver.wrap(UploadFixtureProvider(InstrumentationRegistry.getInstrumentation().context.assets))
+        val editor = LibraryEditor(context, session, resolver)
+        fun uri(file: String) = Uri.parse("content://io.dagaz.player.test.upload-fixture/$file")
+        val shared = editor.stage(uri("high.mp3"))
+        val separate = editor.stage(uri("tone.flac"))
+        try {
+            suspend fun upload(stage: io.dagaz.player.editor.StagedAudio): Track {
+                val job = editor.upload(stage) {}
+                assertEquals(JobStatus.succeeded, job.status)
+                val id = UUID.fromString(job.result!!.jsonObject.getValue("track_id").jsonPrimitive.content)
+                return api.track(session, id)
+            }
+            val sharedTrack = upload(shared)
+            val separateTrack = upload(separate)
+            val artwork = editor.artwork(uri("cover.png"))
+            val android = "Правка Android"
+            val windows = "Правка Windows"
+            val job = editor.edit(listOf(sharedTrack, separateTrack), buildJsonObject {
+                put("artist", android)
+                put("artwork_id", artwork.toString())
+            }).single()
+            assertTrue(job.status == JobStatus.succeeded || job.status == JobStatus.partial)
+            val won = job.status == JobStatus.succeeded
+            if (!won) assertEquals("revision_conflict", job.errors.single().code)
+
+            val windowsOnly = withTimeout(20_000) {
+                var match = editor.search(windows).singleOrNull { it.id != sharedTrack.id }
+                while (match == null) {
+                    delay(100)
+                    match = editor.search(windows).singleOrNull { it.id != sharedTrack.id }
+                }
+                match
+            }
+            val current = api.track(session, sharedTrack.id)
+            assertEquals(sharedTrack.revision + 1, current.revision)
+            assertEquals(if (won) android else windows, current.artist)
+            assertEquals(if (won) artwork else windowsOnly.artworkId, current.artworkId)
+            val own = editor.search(android)
+            assertEquals(if (won) 2 else 1, own.size)
+            val editedFlac = own.single { it.id == separateTrack.id }
+            assertEquals(artwork, editedFlac.artworkId)
+            val catalog = api.tracks(session).items
+            assertEquals(3, catalog.size)
+            val sameName = catalog.filter { it.filename == "high.mp3" }
+            assertEquals(2, sameName.size)
+            assertEquals(setOf(sharedTrack.id, windowsOnly.id), sameName.map { it.id }.toSet())
+
+            val scope = LocalDatabase.scope(session)
+            val db = Room.inMemoryDatabaseBuilder(context, LocalDatabase::class.java).build()
+            try {
+                val sync = CatalogSync(context, db, session)
+                sync.refresh()
+                val local = requireNotNull(db.dao().record("track", current.id.toString()))
+                assertEquals(current.artworkId, Wire.json.decodeFromString<Track>(local.payload).artworkId)
+                sync.covers(listOf(current, editedFlac, windowsOnly))
+            } finally {
+                db.close()
+            }
+            val otherCover = requireNotNull(windowsOnly.artworkId)
+            assertNotEquals(artwork, otherCover)
+            for (id in listOf(artwork, otherCover)) {
+                val file = File(context.noBackupFilesDir, "covers-$scope/$id.png")
+                assertArrayEquals(api.artwork(session, id), file.readBytes())
+            }
+        } finally {
+            editor.discard(shared)
+            editor.discard(separate)
         }
     }
 
