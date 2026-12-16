@@ -1,3 +1,4 @@
+use super::{handoff_replay::HandoffReplay, metro::state_when};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -88,5 +89,41 @@ pub(super) async fn start_source(
             .await
     })
     .await??;
+    Ok(())
+}
+
+pub(super) async fn replay(
+    windows: &ServerConnection,
+    track: Uuid,
+    probe: &HandoffReplay,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    start_source(windows, track).await?;
+    let target = windows
+        .playback_devices()
+        .await?
+        .into_iter()
+        .find(|device| device.online && matches!(device.platform, Platform::Android))
+        .expect("paired Android target");
+    let source = state_when(windows, Duration::from_secs(10), |state| {
+        state.owner_device_id == Some(windows.device_id())
+            && !state.paused
+            && state.last_report_sequence > 0
+    })
+    .await?;
+    let command = PlaybackCommand {
+        operation_id: Uuid::new_v4(),
+        expected_epoch: source.epoch,
+        action: PlaybackAction::Transfer {
+            target_device_id: target.id,
+        },
+    };
+    probe.transfer(windows, &command).await?;
+    let received = state_when(windows, Duration::from_secs(10), |state| {
+        state.owner_device_id == Some(target.id) && !state.paused && state.last_report_sequence > 0
+    })
+    .await?;
+    assert_eq!(received.epoch, source.epoch + 1);
+    assert_eq!(received.track_id, Some(track));
+    probe.assert_started_once(command.operation_id);
     Ok(())
 }

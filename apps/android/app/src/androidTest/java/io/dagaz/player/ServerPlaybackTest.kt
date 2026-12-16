@@ -220,6 +220,23 @@ class ServerPlaybackTest {
                 verifyFailedTransfers(api, session, Session(api.baseUrl, observer.deviceId, observer.token), windows, player, starts)
                 return@runBlocking
             }
+            if (scenarioName == "HandoffReplay") {
+                val received = withTimeout(15_000) {
+                    var state = api.playbackState(session)
+                    while (state.ownerDeviceId != session.deviceId || state.paused || state.lastReportSequence == 0L) {
+                        delay(100)
+                        state = api.playbackState(session)
+                    }
+                    state
+                }
+                assertEquals(track, received.trackId)
+                val position = withContext(Dispatchers.Main) { player.currentPosition }
+                delay(1_000)
+                assertTrue(withContext(Dispatchers.Main) { player.isPlaying && player.currentPosition > position })
+                assertEquals(1, starts.get())
+                assertEquals(received.epoch, api.playbackState(session).epoch)
+                return@runBlocking
+            }
             if (metro) {
                 val repo = DownloadRepository.get(context, session)
                 downloads = repo

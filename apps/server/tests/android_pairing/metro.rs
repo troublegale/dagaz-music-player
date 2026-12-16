@@ -68,7 +68,7 @@ async fn copy_slowly(phone: &mut TcpStream, server: &mut TcpStream) -> std::io::
 
 type MetroResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-async fn state_when(
+pub(super) async fn state_when(
     windows: &ServerConnection,
     deadline: Duration,
     ready: impl Fn(&PlaybackState) -> bool,

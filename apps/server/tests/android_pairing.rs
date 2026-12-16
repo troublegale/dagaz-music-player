@@ -9,6 +9,9 @@ mod editor;
 #[path = "android_pairing/handoff_failure.rs"]
 mod handoff_failure;
 #[cfg(windows)]
+#[path = "common/handoff_replay.rs"]
+mod handoff_replay;
+#[cfg(windows)]
 #[path = "android_pairing/metro.rs"]
 mod metro;
 
@@ -143,15 +146,27 @@ async fn android_pairing_fixture() {
     #[cfg(windows)]
     let fault = (metro_mode.as_deref() == Some("handoff-failure"))
         .then(handoff_failure::HandoffFailure::default);
+    #[cfg(windows)]
+    let replay = (metro_mode.as_deref() == Some("handoff-replay"))
+        .then(handoff_replay::HandoffReplay::default);
     let cross_editor = std::env::var_os("DAGAZ_ANDROID_CROSS_EDITOR")
         .is_some()
         .then(editor::CrossEditor::default);
     if let Some(editor) = &cross_editor {
         server.restart_with_router(|app| editor.wrap(app)).await;
-    } else if metro_mode.as_deref() == Some("handoff-failure") {
+    } else if matches!(
+        metro_mode.as_deref(),
+        Some("handoff-failure" | "handoff-replay")
+    ) {
         #[cfg(windows)]
         server
-            .restart_with_router(|app| fault.as_ref().unwrap().wrap(app))
+            .restart_with_router(|app| {
+                if let Some(fault) = &fault {
+                    fault.wrap(app)
+                } else {
+                    replay.as_ref().unwrap().wrap(app)
+                }
+            })
             .await;
         #[cfg(not(windows))]
         panic!("Handoff failure fixture requires Windows");
@@ -293,7 +308,7 @@ async fn android_pairing_fixture() {
     };
     let result = {
         #[cfg(windows)]
-        let metro = if metro_mode.is_some() && fault.is_none() {
+        let metro = if metro_mode.is_some() && fault.is_none() && replay.is_none() {
             let link = if wifi_metro {
                 None
             } else {
@@ -371,7 +386,19 @@ async fn android_pairing_fixture() {
         } else {
             #[cfg(windows)]
             {
-                if fault.is_some() {
+                if let Some(replay) = &replay {
+                    let track = serde_json::from_value(settings["track_id"].clone()).unwrap();
+                    let peer = peer.as_ref().expect("Windows source process");
+                    tokio::try_join!(
+                        async { completion.await.map_err(|error| error.to_string()) },
+                        async {
+                            handoff_failure::replay(&peer.connection, track, replay)
+                                .await
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                    .map(|(result, ())| result)
+                } else if fault.is_some() {
                     let track = serde_json::from_value(settings["track_id"].clone()).unwrap();
                     let peer = peer.as_ref().expect("Windows source process");
                     tokio::try_join!(
